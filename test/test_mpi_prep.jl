@@ -174,6 +174,7 @@ end
                                    eps_type="krylovschur")
         @test occursin("-eps_ncv 20", s2)              # ncv>0 included
         @test occursin("-eps_smallest_real", s2)
+        @test occursin("-st_type shift ", s2)
 
         # Unsupported `which` is rejected.
         @test_throws ArgumentError BiGSTARS._eps_options(;
@@ -262,13 +263,15 @@ end
         end
     end
 
-    @testset "_keep_by_mass keeps physical, drops near-zero" begin
-        @test BiGSTARS._keep_by_mass([1.0, 1e-12, 2.0]) == [1, 3]    # middle is spurious (≈0)
-        @test BiGSTARS._keep_by_mass([1.0, 2.0, 3.0]) == [1, 2, 3]   # all physical
-        @test BiGSTARS._keep_by_mass([5.0]) == [1]                   # single
-        @test BiGSTARS._keep_by_mass(Float64[]) == Int[]            # empty
-        @test BiGSTARS._keep_by_mass([0.0, 0.0]) == [1, 2]          # all-zero → keep all (fallback)
-        @test BiGSTARS._keep_by_mass([1.0, 0.0, 1.0]) == [1, 3]     # exact-zero dropped
+    @testset "finite eigenpair validation is independent of other modes" begin
+        passes(λ, ax, bx) = BiGSTARS._is_finite_mode(
+            λ, BiGSTARS._mode_residual_norms(λ, ax, bx), 1e-10)
+        @test passes(2.0, [2.0, 0.0], [1.0, 0.0])
+        @test passes(3.0, [0.0, 3e-8], [0.0, 1e-8])
+        @test passes(0.0, [0.0], [1e-8])
+        @test !passes(1e25, [1.0], [0.0])
+        @test !passes(1e25, [1.0], [1e-20])
+        @test !passes(Inf, [1.0], [1.0])
     end
 
     @testset "_union_block_nnz covers every per-k pattern" begin
@@ -316,12 +319,11 @@ end
         @test all(iszero, nonzeros(T))                         # all-zero values
         Uref = sum(abs.(M) for M in values(cache.A_components))
         @test T.colptr == Uref.colptr && T.rowval == Uref.rowval   # exactly the union structure
-        # the fix's premise: A_rows(k) + template carries the FULL union structure for every k,
-        # so an INSERT refill overwrites every preallocated slot (no stale values).
-        for k in (0.5, 7.0)
+        for k in (0.5, 0.0, 7.0)
             Ak, _ = BiGSTARS.assemble_rows(cache, k, 0, N)
-            S = Ak + T
-            @test S.colptr == T.colptr && S.rowval == T.rowval
+            S = BiGSTARS._fill_union_values!(T, Ak)
+            @test S == Ak
+            @test S.colptr == Uref.colptr && S.rowval == Uref.rowval
         end
     end
 

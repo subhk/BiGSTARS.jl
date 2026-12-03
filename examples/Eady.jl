@@ -158,9 +158,8 @@ cache = discretize(prob)
 
 # ## 8. Solve over wavenumbers with adaptive shift
 function solve_eady(cache, k_values, Ri)
-    ## Distributed SLEPc solve over all wavenumbers (adaptive-σ is internal);
-    ## which=:LR selects the largest-real (most unstable) modes near the shift.
-    results = solve(cache, collect(Float64.(k_values)); sigma_0=0.02, nev=1, which=:LR)
+    ## Target the unstable branch near the positive growth-rate estimate.
+    results = solve(cache, collect(Float64.(k_values)); sigma_0=0.02, nev=1, which=:LM)
 
     ## Only rank 0 has populated results.
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return Float64[]
@@ -180,12 +179,11 @@ function solve_eady(cache, k_values, Ri)
 
     ## Compare with analytical Eady solution
     println("\nComparison with Eady (1949) analytical solution:")
-    for k_test in [0.1, 0.5, 1.0, 1.5]
+    for (idx, k_test) in enumerate(k_values)
         mu = k_test * sqrt(Ri)
         arg1 = coth(0.5mu) - 0.5mu
         arg2 = 0.5mu - tanh(0.5mu)
         sigma_theory = arg1 * arg2 > 0 ? (1.0 / sqrt(Ri)) * sqrt(arg1 * arg2) : 0.0
-        idx = argmin(abs.(collect(k_values) .- k_test))
         @printf "  k=%.1f: numerical=%.6f, analytical=%.6f\n" k_test growth_rates[idx] sigma_theory
     end
 

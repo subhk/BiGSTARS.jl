@@ -66,7 +66,8 @@ dgdy = differentiate(g, domain_y, :y; filter=:2/3)     # cos(y), dealiased
 function differentiate(f::AbstractVector, domain::Domain, coord::Symbol;
                        order::Int=1, filter::Union{Symbol,Function}=:none)
     @assert order >= 1 "Derivative order must be ≥ 1"
-    if eltype(f) <: Complex
+    spec = domain.coords[coord]
+    if spec isa ChebyshevBasisSpec && eltype(f) <: Complex
         # Differentiation is linear — handle real & imaginary parts separately so complex
         # inputs (e.g. reconstructed eigenfunctions) keep their imaginary part instead of
         # throwing InexactError / being dropped in the Float64 paths below.
@@ -74,7 +75,6 @@ function differentiate(f::AbstractVector, domain::Domain, coord::Symbol;
         di = differentiate(imag.(f), domain, coord; order=order, filter=filter)
         return complex.(dr, di)
     end
-    spec = domain.coords[coord]
 
     if spec isa ChebyshevBasisSpec
         N = spec.N
@@ -173,10 +173,13 @@ function to_physical(c::AbstractVector, coord_type::Symbol;
         return chebyshev_evaluate(c, x)
     elseif coord_type == :fourier
         N = length(c)
+        # A real-valued coefficient array can still describe a complex
+        # physical field (e.g. a single positive-frequency mode).
         result = ifft(c * N)
-        # Real coefficients → real field (drop FFT round-off imag). Complex coefficients
-        # (e.g. a reconstructed eigenfunction) → keep the full complex field.
-        return eltype(c) <: Real ? real.(result) : result
+        if eltype(c) <: Real && all(j -> c[1+j] == c[1+N-j], 1:((N-1) ÷ 2))
+            return real.(result)  # Hermitian-symmetric real inputs give a real field
+        end
+        return result
     else
         error("Unknown coordinate type: $coord_type")
     end

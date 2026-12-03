@@ -186,7 +186,12 @@ function distribute_products(expr::ExprNode)
         return BinaryOpNode(expr.op, left, right)
 
     elseif expr isa UnaryOpNode
-        return UnaryOpNode(expr.op, distribute_products(expr.expr))
+        inner = distribute_products(expr.expr)
+        expr.op == :+ && return inner
+        if expr.op == :- && inner isa BinaryOpNode && inner.op in (:+, :-)
+            return distribute_products(BinaryOpNode(:*, ConstNode(-1.0), inner))
+        end
+        return UnaryOpNode(expr.op, inner)
 
     elseif expr isa DerivNode
         # Differentiation is linear: d(A + B) → dA + dB, d(A - B) → dA - dB

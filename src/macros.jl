@@ -459,9 +459,15 @@ macro derive_bc(args...)
 
     # Count derivative order from the inner expression
     deriv_order = 0
+    deriv_coord = nothing
     while inner isa Expr && inner.head == :call && length(inner.args) == 2
         fname = string(inner.args[1])
         if length(fname) == 2 && fname[1] == 'd'
+            coord = Symbol(fname[2])
+            if deriv_coord !== nothing && deriv_coord != coord
+                error("@derive_bc requires derivatives in one boundary-normal direction")
+            end
+            deriv_coord = coord
             deriv_order += 1
             inner = inner.args[2]
         else
@@ -481,6 +487,10 @@ macro derive_bc(args...)
     return quote
         c = $coord_ast
         isnothing(c) && error("No Chebyshev direction for @derive_bc")
+        requested = $(QuoteNode(deriv_coord))
+        if requested !== nothing && requested != c
+            throw(ArgumentError("@derive_bc derivative in :$requested must be in the boundary-normal direction :$c"))
+        end
         add_derived_bc!($prob_expr, $(QuoteNode(var_name)), $side, c, $deriv_order, Float64($rhs_val))
     end
 end

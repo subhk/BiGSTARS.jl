@@ -98,17 +98,22 @@ up   = [Δσ₀ * incre^(i-1) * abs(σ₀) for i in 1:n_tries]
 schedule = vcat(σ₀, σ₀ .+ up, σ₀ .- up)
 ```
 
-Each attempt re-targets SLEPc via `EPSSetTarget`; rank 0 filters spurious
-(singular-`B`) modes, sorts the survivors by distance to the shift, and decides
-whether successive `λ₁` agree to within `ϵ`. The stop decision is broadcast so
-every rank stays in lockstep (the solve is collective).
+Each attempt registers the operators with SLEPc, sets the new target, and runs a fresh
+eigensolve. Rank 0 sorts the accepted eigenpairs by distance to the current shift and
+stops when successive leading eigenvalues agree within `ϵ`.
 
-## Spurious-mode filtering
+The extremal selectors `:LR`, `:SR`, `:LI`, and `:SI` use a single regular generalized
+solve with `STSHIFT` and a zero shift. This requires an invertible mass matrix. Results
+are ordered by the requested real or imaginary component. Use `:LM` to target finite
+modes of a descriptor pencil with a singular mass matrix.
 
-Descriptor / augmented-derived systems have a singular `B` (zero rows for
-constraint and boundary equations), producing infinite eigenvalues. `solve` drops
-modes with `‖Bχ‖ ≈ 0` and keeps the physical `O(1)`-mass modes. For a non-singular
-`B` this is a no-op.
+## Finite-mode checks
+
+Each rank computes its part of `Aχ`, `Bχ`, and the residual `Aχ - λBχ`. The solver
+discards nonfinite eigenvalues, exact null-mass vectors, and eigenpairs whose residual
+is too large relative to their own operator images. Each mode is checked independently,
+so equations written in different units can have different mass norms. For eigenvalues
+near zero, the residual check uses an absolute eigenvalue tolerance.
 
 ## Utility functions
 

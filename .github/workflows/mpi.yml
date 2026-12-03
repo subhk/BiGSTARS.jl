@@ -5,6 +5,7 @@ on:
     paths:
       - 'ext/**'
       - 'src/mpi_prep.jl'
+      - 'src/results.jl'
       - 'test/mpi/**'
       - 'Project.toml'
       - '.github/workflows/mpi.yml'
@@ -12,6 +13,7 @@ on:
     paths:
       - 'ext/**'
       - 'src/mpi_prep.jl'
+      - 'src/results.jl'
       - 'test/mpi/**'
       - 'Project.toml'
       - '.github/workflows/mpi.yml'
@@ -112,3 +114,9 @@ jobs:
 
       - name: Run reuse_factorization test (n=4, groups)
         run: mpiexec --oversubscribe -n 4 julia --project=test/mpi test/mpi/test_slepc_reuse.jl
+
+      - name: Check extremal eigenvalue selectors
+        run: |
+          for selector in LR SR LI SI; do
+            mpiexec -n 2 julia --project=test/mpi test/mpi/test_slepc_extrema.jl "$selector"
+          done

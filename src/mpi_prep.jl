@@ -116,16 +116,24 @@ end
 """
     _union_template(components, rstart, rend, N) -> SparseMatrixCSC{ComplexF64,Int}
 
-The union pattern (see [`_union_pattern`](@ref)) with all-zero `ComplexF64` values. Adding it
-to a per-wavenumber owned-row slice forces the slice to carry the FULL union structure
-(explicit zeros where that wavenumber's own entries are absent), so an `INSERT_VALUES` refill
-overwrites every union slot — no stale values from a previous wavenumber, and no need for
-`MatZeroEntries` (which PetscWrap 0.1.5 does not wrap). Pure-Julia.
+The union pattern with explicit zeros. Fill its values at each wavenumber with
+[`_fill_union_values!`](@ref) before inserting all its entries into PETSc.
 """
 function _union_template(components, rstart::Integer, rend::Integer, N::Integer)
     U = _union_pattern(components, rstart, rend, N)
     return SparseMatrixCSC(size(U, 1), size(U, 2), U.colptr, U.rowval,
                            zeros(ComplexF64, length(U.nzval)))
+end
+
+"""Copy a wavenumber's values into its union template, including zeros at absent entries."""
+function _fill_union_values!(template::SparseMatrixCSC, rows::SparseMatrixCSC)
+    fill!(nonzeros(template), 0)
+    for col in axes(rows, 2), idx in nzrange(rows, col)
+        value = nonzeros(rows)[idx]
+        iszero(value) && continue
+        template[rowvals(rows)[idx], col] = value
+    end
+    return template
 end
 
 """
@@ -198,13 +206,14 @@ verifies the solve.
 function _eps_options(; nev, which, tol, maxiter, ncv, mat_solver, eps_type,
                       reuse_factorization::Bool=false)
     haskey(_WHICH_OPT, which) || throw(ArgumentError("unsupported which=$which"))
+    transform = which === :LM ? "sinvert" : "shift"
     opts = "-eps_type $(eps_type) " *
            "-eps_gen_non_hermitian " *                # generalized non-Hermitian pencil (EPS_GNHEP)
            "-eps_nev $(nev) " *
            "-eps_tol $(tol) " *
            "-eps_max_it $(maxiter) " *
            "-eps_$(_WHICH_OPT[which]) " *
-           "-st_type sinvert " *
+           "-st_type $(transform) " *
            "-st_pc_type lu " *
            "-st_pc_factor_mat_solver_type $(mat_solver) "
     ncv > 0 && (opts *= "-eps_ncv $(ncv) ")
@@ -285,7 +294,7 @@ function restrict_cache_rows(cache, rstart::Integer, rend::Integer)
     return DiscretizationCache(_slice_rows(cache.A_components), _slice_rows(cache.B_components),
         cache.derived_caches, cache.N_total, cache.N_per_var, cache.N_vars,
         cache.domain, cache.derived_var_order, (Int(rstart), Int(rend)),
-        ReconstructMemo())
+        ReconstructMemo(), cache.source_problem)
 end
 
 """

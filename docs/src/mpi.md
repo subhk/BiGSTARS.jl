@@ -78,7 +78,7 @@ its group's rank 0.
 For very large problems, build the cache with `discretize_distributed(prob; ngroups=G)`
 instead of `discretize(prob)`. It returns a cache holding only that rank's owned rows of
 the operator components on every rank. Every rank (including group roots) holds only its
-owned rows: the singular-B spurious-mode filter is computed distributedly (`MatMult` +
+owned rows: the finite-eigenpair residual check runs on distributed vectors (`MatMult` +
 `MPI.Allreduce`), so no rank needs the full mass matrix. Pass the **same** `ngroups` to
 `solve`:
 
@@ -167,9 +167,10 @@ mpiexec -n 4 julia --project=test/mpi examples/eady_mpi.jl
 ## Notes
 
 - `which=:LM` targets eigenvalues nearest `sigma_0` (shift-and-invert).
-  `:LR`/`:SR`/`:LI`/`:SI` select by real/imaginary extremes.
+  `:LR`/`:SR`/`:LI`/`:SI` select by real/imaginary extremes on pencils with
+  invertible `B`. These selectors solve once using a zero shift.
 - `mat_solver` picks the parallel direct solver for the inner solves
   (`:mumps`, `:superlu_dist`, or `:petsc`).
-- `solve` runs an adaptive-σ retry loop (`n_tries`, `Δσ₀`, `incre`, `ϵ`) around
+- For `which=:LM`, `solve` runs an adaptive-σ retry loop (`n_tries`, `Δσ₀`, `incre`, `ϵ`) around
   `sigma_0`, and gathers eigenvectors to rank 0 for reconstruction.
 ```

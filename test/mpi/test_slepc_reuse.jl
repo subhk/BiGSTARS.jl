@@ -24,7 +24,7 @@ prob = EVP(dom, variables=[:u], eigenvalue=:sigma)
 cache = discretize(prob)
 
 ng = (nprocs % 2 == 0) ? 2 : 1
-ks = [0.5, 1.0, 1.5, 2.0]
+ks = [0.5, 1.0, 0.0, 0.0, 2.0]  # both groups refill at zero after a nonzero k
 
 # Reuse path on a full cache: A/B/eps held across the group's k-subset.
 res = solve(cache, ks; sigma_0=10.0, nev=4, which=:LM, tol=1e-10,

@@ -421,9 +421,10 @@ using SparseArrays
         h(e) = BiGSTARS._distribute_deriv(e, :z, 1)
         @test h(BinaryOpNode(:+, VarNode(:a), VarNode(:b))) ==
               BinaryOpNode(:+, DerivNode(VarNode(:a), :z), DerivNode(VarNode(:b), :z))
-        # scalar/param on the right of a product stays outside the derivative
+        # Parameter derivatives must be retained until the coefficient field is known.
         @test h(BinaryOpNode(:*, VarNode(:a), ParamNode(:U))) ==
-              BinaryOpNode(:*, DerivNode(VarNode(:a), :z), ParamNode(:U))
+              BinaryOpNode(:+, BinaryOpNode(:*, VarNode(:a), DerivNode(ParamNode(:U), :z)),
+                               BinaryOpNode(:*, DerivNode(VarNode(:a), :z), ParamNode(:U)))
         @test h(DerivNode(VarNode(:a), :y)) == DerivNode(DerivNode(VarNode(:a), :z), :y)
         @test h(UnaryOpNode(:-, VarNode(:a))) == UnaryOpNode(:-, DerivNode(VarNode(:a), :z))
         @test_throws ErrorException h(BinaryOpNode(:*, VarNode(:a), VarNode(:b)))  # non-scalar product

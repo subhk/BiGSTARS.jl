@@ -134,3 +134,31 @@ if rank == 0
     end
     ts5.anynonpass && exit(1)
 end
+
+# The second target is near a mode outside the first Krylov subspace.
+high = EVP(Domain(z=Chebyshev(N=80, lower=0.0, upper=1.0)), variables=[:u], eigenvalue=:sigma)
+@equation high sigma*u == -dz(dz(u))
+@bc high left(u) == 0
+@bc high right(u) == 0
+λ20 = (20π)^2
+shift0 = 10.0
+shift1 = λ20 + 0.25
+adaptive = only(solve(discretize(high); sigma_0=shift0, nev=4, tol=1e-10,
+                      n_tries=1, Δσ₀=(shift1-shift0)/shift0))
+if rank == 0
+    @testset "adaptive solve retargets the Krylov subspace" begin
+        @test adaptive.history.eigenvalues[1] ≈ π^2 rtol=1e-5
+        @test adaptive.history.eigenvalues[2] ≈ λ20 rtol=1e-5
+    end
+end
+
+scaled = EVP(Domain(y=Fourier(8, [0, 2π])), variables=[:u, :v], eigenvalue=:sigma)
+@equation scaled sigma*u == 2*u + dy(u)
+@equation scaled sigma*(1e-8*v) == 3e-8*v + 1e-8*dy(v)
+scaled_result = only(solve(discretize(scaled); sigma_0=2.5, nev=4, tol=1e-10, n_tries=0))
+if rank == 0
+    @testset "rescaling an equation preserves both finite modes" begin
+        @test minimum(abs, scaled_result.eigenvalues .- 2) < 1e-7
+        @test minimum(abs, scaled_result.eigenvalues .- 3) < 1e-7
+    end
+end

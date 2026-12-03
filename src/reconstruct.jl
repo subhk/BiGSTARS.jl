@@ -36,12 +36,12 @@ macro compute(expr)
         length(stmts) == 1 && (rhs = stmts[1])
     end
 
-    prob_ref = :(_get_active_prob())
-    expr_ast = parse_expr_ast(rhs, prob_ref)
+    expr_ast = parse_expr_ast(rhs, :(context.prob))
 
     return quote
-        $(esc(result_sym)) = _evaluate_expr($expr_ast, $prob_ref,
-            _compute_cache[], _compute_eigvec[], _compute_k[])
+        context = _compute_context()
+        $(esc(result_sym)) = _evaluate_expr($expr_ast, context.prob,
+            context.cache, context.eigvec, context.k)
     end
 end
 
@@ -56,17 +56,25 @@ Set up the context for `@compute`. Call once after solving.
 ```
 """
 macro compute_setup(cache, eigvec, k)
-    return quote
-        _compute_cache[] = $(esc(cache))
-        _compute_eigvec[] = $(esc(eigvec))
-        _compute_k[] = Float64($(esc(k)))
-    end
+    return :(_set_compute_context!($(esc(cache)), $(esc(eigvec)), $(esc(k))))
 end
 
-# Module-level storage for @compute context
-const _compute_cache = Ref{Union{Nothing,DiscretizationCache}}(nothing)
-const _compute_eigvec = Ref{Any}(nothing)
-const _compute_k = Ref{Float64}(0.0)
+const _compute_context_key = gensym(:bigstars_compute)
+
+function _set_compute_context!(cache::DiscretizationCache, eigvec::AbstractVector, k::Real)
+    length(eigvec) == cache.N_total || throw(DimensionMismatch("Eigenvector length must match the cache size"))
+    # Manually constructed caches predate problem metadata. Capture their
+    # active problem at setup, as callers did before discretize stored it.
+    prob = isnothing(cache.source_problem) ? _get_active_prob() : cache.source_problem
+    task_local_storage(_compute_context_key, (; cache, eigvec, k=Float64(k), prob))
+    return nothing
+end
+
+function _compute_context()
+    context = get(task_local_storage(), _compute_context_key, nothing)
+    isnothing(context) && error("Call @compute_setup before using @compute in this task")
+    return context
+end
 
 # Memoized T→T Chebyshev derivative operators, keyed by (N_z, scale). S₀ is
 # bidiagonal upper-triangular but its inverse is dense, so building
@@ -159,11 +167,11 @@ function _evaluate_expr(expr::ExprNode, prob::EVP, cache::DiscretizationCache,
                 return rv .* _evaluate_expr(expr.left, prob, cache, eigvec, k)
             elseif _is_field_param(expr.left, prob)
                 right_vec = _evaluate_expr(expr.right, prob, cache, eigvec, k)
-                M = _field_param_operator(expr.left::ParamNode, prob, domain, N_per_var)
+                M = discretize_expr_in_T(expr.left, prob, N_per_var)
                 return M * right_vec
             elseif _is_field_param(expr.right, prob)
                 left_vec = _evaluate_expr(expr.left, prob, cache, eigvec, k)
-                M = _field_param_operator(expr.right::ParamNode, prob, domain, N_per_var)
+                M = discretize_expr_in_T(expr.right, prob, N_per_var)
                 return M * left_vec
             else
                 # Field * field: multiplication in coefficient space
@@ -181,7 +189,12 @@ function _evaluate_expr(expr::ExprNode, prob::EVP, cache::DiscretizationCache,
                     return M * right_vec
                 else
                     # Fourier-only: convolution
-                    M = fourier_multiply_operator(left_vec, length(left_vec))
+                    M = if length(domain.resolved_dims) == 2
+                        nslow, nfast = (get_N(domain, dim) for dim in domain.resolved_dims)
+                        _fourier_2d_coeff_multiply(reshape(left_vec, nfast, nslow))
+                    else
+                        fourier_multiply_operator(left_vec, length(left_vec); tol=0.0)
+                    end
                     return M * right_vec
                 end
             end
@@ -205,24 +218,6 @@ function _is_field_param(expr::ExprNode, prob::EVP)
            !(prob.parameters[expr.name] isa Number)
 end
 
-function _field_param_operator(param::ParamNode, prob::EVP, domain::Domain, N_per_var::Int)
-    val = prob.parameters[param.name]
-    if val isa AbstractMatrix && size(val) == (N_per_var, N_per_var)
-        return ComplexF64.(val)
-    end
-
-    f_vec = vec(val)
-    cheb_dim = _find_chebyshev_dim(domain)
-    fourier_dim = _find_fourier_dim(domain)
-    if !isnothing(cheb_dim) && !isnothing(fourier_dim)
-        return _build_2d_field_multiply(f_vec, domain, cheb_dim, fourier_dim, 0)
-    elseif !isnothing(cheb_dim)
-        c = chebyshev_coefficients(Float64.(f_vec))
-        return ComplexF64.(multiplication_operator(c, length(f_vec)))
-    else
-        return fourier_multiply_operator(fft(f_vec) / length(f_vec), length(f_vec))
-    end
-end
 
 """
     reconstruct(cache, prob, eigvec, k, field_name::Symbol) -> Vector{ComplexF64}

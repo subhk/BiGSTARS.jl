@@ -21,8 +21,8 @@ Stored boundary condition.
 Two kinds:
 - **Algebraic** (`is_dynamic == false`): `left(psi) == 0`. Only modifies A; B row is zeroed.
 - **Dynamic** (`is_dynamic == true`): `left(sigma*dz(psi) + U*dx(dz(psi))) == 0`.
-  Contains the eigenvalue symbol. The eigenvalue side goes to B, the rest to A —
-  exactly like an equation but evaluated at the boundary.
+  A boundary residual `R(psi) + sigma*M(psi) == 0` contributes the rows
+  `A = R` and `B = -M` to the generalized eigenproblem.
 """
 struct BoundaryCondition
     side::Symbol          # :left or :right

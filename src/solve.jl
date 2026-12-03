@@ -12,7 +12,9 @@
           manage_init=true, verbose=false) -> Vector{SolverResults}
 
 Distributed eigensolve via SLEPc over PETSc, one generalized pencil per wavenumber
-spread across all MPI ranks, with adaptive-σ shift-and-invert. Provided by the
+spread across all MPI ranks. `which=:LM` targets the shift using adaptive shift-and-invert.
+Extremal selectors (`:LR`, `:SR`, `:LI`, `:SI`) require invertible `B` and solve once
+with a zero shift, returning modes ordered by the requested component. Provided by the
 package extension `BiGSTARSMPIExt`, which loads only when `MPI`, `PetscWrap`, and
 `SlepcWrap` are all imported. Returns `Vector{SolverResults}`, fully populated on
 rank 0; other ranks return empty markers.
@@ -41,8 +43,8 @@ end
     discretize_distributed(prob; ngroups=1, kwargs...) -> DiscretizationCache
 
 MPI-coupled discretize: builds the full cache, then returns a per-rank row-restricted
-cache (every rank keeps only its owned rows of the k-components; the singular-B mass
-filter is computed distributedly). Note: legacy derived-variable caches
+cache (every rank keeps only its owned rows of the k-components; the finite-eigenpair residual
+check runs on distributed vectors). Note: legacy derived-variable caches
 (`augment_derived=false`) are still kept full on every rank, since `H(k)` is rebuilt
 per wavenumber — so that path does not get the row-distribution memory saving. Provided by
 the extension `BiGSTARSMPIExt` (requires MPI, PetscWrap, SlepcWrap + a complex-scalar

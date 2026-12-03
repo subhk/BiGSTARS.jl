@@ -48,7 +48,11 @@ struct DiscretizationCache
     # Memo for `reconstruct`: per-field RHS term matrices (k-independent) and
     # H(k) per (field, k). H(k) is near-dense, so the H memo is size-capped.
     reconstruct_memo::ReconstructMemo
+    source_problem::Union{EVP,Nothing}
 end
+
+DiscretizationCache(A, B, derived, n, nper, nvars, domain, order, rows, memo::ReconstructMemo) =
+    DiscretizationCache(A, B, derived, n, nper, nvars, domain, order, rows, memo, nothing)
 
 const FieldMultiplyCacheKey = Tuple{Symbol, Symbol, Union{Nothing, Symbol}}
 const FieldOpCacheKey = Tuple{Symbol, Int}  # (field_name, cheb_order)
@@ -263,16 +267,11 @@ function validate_problem(prob::EVP)
     n_vars == n_eqs ||
         error("Need $n_vars equations for $n_vars variables, got $n_eqs")
 
-    # Validate BC count: for Chebyshev directions, each variable's equation
-    # needs enough BCs to match the highest z-derivative order
-    cheb_dim = nothing
-    for dim in prob.domain.resolved_dims
-        if prob.domain.coords[dim] isa ChebyshevBasisSpec
-            cheb_dim = dim
-            break
-        end
-    end
-
+    resolved = prob.domain.resolved_dims
+    length(resolved) <= 2 || error("At most two resolved dimensions are supported")
+    count(dim -> prob.domain.coords[dim] isa ChebyshevBasisSpec, resolved) <= 1 ||
+        error("At most one resolved Chebyshev dimension is supported")
+    cheb_dim = _find_chebyshev_dim(prob.domain)
     if !isnothing(cheb_dim)
         # Count BCs per variable
         bc_counts = Dict{Symbol, Int}()
@@ -334,6 +333,21 @@ function _try_scalar(expr::ExprNode, prob::EVP)::Union{ComplexF64, Nothing}
         return (isnothing(l) || isnothing(r)) ? nothing : l * r
     end
     return nothing
+end
+
+# Physical scalar/field coefficients multiply pointwise, including products of fields.
+# A square precomputed operator retains its written composition order.
+function _is_pointwise_coefficient(expr::ExprNode, prob::EVP, n::Int)
+    if expr isa ParamNode
+        value = prob.parameters[expr.name]
+        return !(value isa AbstractMatrix && size(value) == (n, n))
+    elseif expr isa UnaryOpNode
+        return _is_pointwise_coefficient(expr.expr, prob, n)
+    elseif expr isa BinaryOpNode
+        return _is_pointwise_coefficient(expr.left, prob, n) &&
+               _is_pointwise_coefficient(expr.right, prob, n)
+    end
+    return expr isa ConstNode
 end
 
 function discretize_expr(expr::ExprNode, prob::EVP, N_per_var::Int, highest_cheb_order::Int,
@@ -431,6 +445,12 @@ function discretize_expr(expr::ExprNode, prob::EVP, N_per_var::Int, highest_cheb
                     G = discretize_expr(expr.left, prob, N_per_var, highest_cheb_order, ctx)
                     result = _field_times_operator(param, G, prob, cheb_dim, highest_cheb_order, N_per_var, ctx)
                     return sc == ComplexF64(1.0) ? result : sc .* result
+                elseif _is_pointwise_coefficient(expr.left, prob, N_per_var) ||
+                       _is_pointwise_coefficient(expr.right, prob, N_per_var)
+                    # Compose the coefficient chain in one basis. Converting each
+                    # operand independently inserts an extra S between the factors.
+                    return _full_conversion(domain, highest_cheb_order, ctx) *
+                           discretize_expr_in_T(expr, prob, N_per_var, ctx)
                 else
                     return discretize_expr(expr.left, prob, N_per_var, highest_cheb_order, ctx) *
                            discretize_expr(expr.right, prob, N_per_var, highest_cheb_order, ctx)
@@ -466,7 +486,7 @@ function discretize_expr_in_T(expr::ExprNode, prob::EVP, N_per_var::Int,
         elseif val isa AbstractMatrix && size(val) == (N_per_var, N_per_var)
             return ComplexF64.(val)
         else
-            isnothing(cheb_dim) && return ComplexF64.(spdiagm(0 => vec(val)))
+            isnothing(cheb_dim) && return _fourier_field_multiply(val, domain)
             return _field_multiply_T_lifted(expr, prob, N_per_var, cheb_dim, ctx)
         end
 
@@ -475,8 +495,12 @@ function discretize_expr_in_T(expr::ExprNode, prob::EVP, N_per_var::Int,
 
     elseif expr isa BinaryOpNode
         if expr.op == :*
-            return discretize_expr_in_T(expr.left, prob, N_per_var, ctx) *
-                   discretize_expr_in_T(expr.right, prob, N_per_var, ctx)
+            left = discretize_expr_in_T(expr.left, prob, N_per_var, ctx)
+            right = discretize_expr_in_T(expr.right, prob, N_per_var, ctx)
+            if _is_pointwise_coefficient(expr.right, prob, N_per_var) && _has_linear_variable(expr.left)
+                return right * left
+            end
+            return left * right
         elseif expr.op == :+
             return discretize_expr_in_T(expr.left, prob, N_per_var, ctx) +
                    discretize_expr_in_T(expr.right, prob, N_per_var, ctx)
@@ -764,6 +788,25 @@ function _assemble_2d_block_toeplitz(Mz_blocks::AbstractVector{<:SparseMatrixCSC
     return sparse(rows, cols, vals, N_total, N_total)
 end
 
+# Fourier-only grids use circular convolution along each periodic axis. In two
+# resolved dimensions the second declared coordinate is the contiguous index.
+function _fourier_field_multiply(values, domain::Domain)
+    N = total_grid_size(domain)
+    length(values) == N || throw(DimensionMismatch("Expected $N periodic field samples"))
+    if length(domain.resolved_dims) <= 1
+        return fourier_multiply_operator(fft(vec(values)) ./ N, N; tol=0.0)
+    end
+    nslow, nfast = (get_N(domain, dim) for dim in domain.resolved_dims)
+    coeffs = fft(reshape(values, nfast, nslow)) ./ N
+    return _fourier_2d_coeff_multiply(coeffs)
+end
+
+function _fourier_2d_coeff_multiply(coeffs::AbstractMatrix)
+    nfast, nslow = size(coeffs)
+    blocks = [fourier_multiply_operator(column, nfast; tol=0.0) for column in eachcol(coeffs)]
+    return _assemble_2d_block_toeplitz(blocks, nfast, nslow)
+end
+
 """
 Complex-valued Chebyshev multiplication operator.
 Same algorithm as `multiplication_operator` but with complex coefficients.
@@ -815,7 +858,10 @@ function _lift_to_2d(op_1d::AbstractMatrix, dim::Symbol, domain::Domain)
     # 2D case: find which dimension this operator acts on
     @assert length(resolved) == 2 "Only 1D and 2D resolved domains supported"
 
-    dim1, dim2 = resolved[1], resolved[2]
+    dim1, dim2 = resolved
+    if domain.coords[dim1] isa ChebyshevBasisSpec && domain.coords[dim2] isa FourierBasisSpec
+        dim1, dim2 = dim2, dim1  # mixed domains always store Chebyshev coefficients contiguously
+    end
     N1 = get_N(domain, dim1)
     N2 = get_N(domain, dim2)
 
@@ -938,7 +984,7 @@ function _converted_field_multiply(param::ParamNode, prob::EVP, N_per_var::Int,
                                    ctx::Union{Nothing, DiscretizationContext})
     domain = prob.domain
     cheb_dim = _find_chebyshev_dim(domain)
-    isnothing(cheb_dim) && return ComplexF64.(spdiagm(0 => vec(prob.parameters[param.name])))
+    isnothing(cheb_dim) && return _fourier_field_multiply(prob.parameters[param.name], domain)
 
     M_t = _field_multiply_T(param, ComplexF64(1.0), prob, cheb_dim, ctx)
     if size(M_t, 1) == N_per_var
@@ -1057,92 +1103,61 @@ function _sparse_block_inverse(op::AbstractMatrix, domain::Domain;
     fourier_dim = _find_fourier_dim(domain)
     N = size(op, 1)
 
-    if isnothing(cheb_dim) || isnothing(fourier_dim)
-        # 1D (or no Fourier dim): apply boundary bordering — replace the last rows with
-        # BC rows before inverting — matching the 2D block path below. Without this a
-        # null-space operator (e.g. dz(dz(v)) with Dirichlet BCs) is singular and the
-        # solve throws (LAPACKException), which broke the legacy augment_derived=false path.
-        M = Matrix(op)
-        if !isempty(bcs) && !isnothing(cheb_dim)
-            spec = domain.coords[cheb_dim]
-            for (i, bc) in enumerate(bcs)
-                deriv_order = count_bc_deriv_order(bc.expr)
-                row = chebyshev_boundary_row(bc.side, deriv_order, N;
-                                             a=spec.lower, b=spec.upper)
-                M[N - i + 1, :] = ComplexF64.(row)
-            end
+    N_z = isnothing(cheb_dim) ? N : get_N(domain, cheb_dim)
+    nblocks = N ÷ N_z
+    boundary_rows = Vector{Float64}[]
+    for bc in bcs
+        iszero(bc.rhs) || throw(ArgumentError("Derived-variable boundary conditions must be homogeneous"))
+        spec = domain.coords[bc.coord]
+        push!(boundary_rows, chebyshev_boundary_row(bc.side, count_bc_deriv_order(bc.expr),
+                                                   N_z; a=spec.lower, b=spec.upper))
+    end
+    length(boundary_rows) <= N_z || throw(ArgumentError("Too many derived-variable boundary conditions"))
+
+    # For a bordered system M v = P rhs, P zeros the tau rows. Multiplying
+    # inv(M) by P is equivalent to zeroing those columns of the inverse.
+    function bordered_inverse!(M, allow_singular)
+        n = size(M, 1)
+        for start in 0:N_z:n-1, (i, row) in enumerate(boundary_rows)
+            r = start + N_z - i + 1
+            M[r, :] .= 0
+            M[r, start+1:start+N_z] .= row
         end
-        return sparse(M \ Matrix(ComplexF64(1.0) * I, N, N))
+        F = lu!(M; check=!allow_singular)
+        issuccess(F) || return spzeros(ComplexF64, n, n)
+        H = inv(F)
+        for start in 0:N_z:n-1, i in eachindex(boundary_rows)
+            H[:, start + N_z - i + 1] .= 0
+        end
+        return sparse(H)
     end
 
-    N_z = domain.coords[cheb_dim].N
-    N_y = domain.coords[fourier_dim].N
-    @assert N_y * N_z == N
-
-    # Check if operator is block-diagonal (each N_z × N_z block is independent).
-    # Accumulate per-block ‖·‖² directly from the sparse structure — O(nnz),
-    # no densification of the full operator.
-    op_sp = op isa SparseMatrixCSC{ComplexF64, Int} ? op : sparse(ComplexF64.(op))
-    is_block_diag = true
-    let rows = rowvals(op_sp), vals = nonzeros(op_sp), tol2 = 1e-12^2
-        offnorm2 = zeros(Float64, N_y, N_y)
-        for col in 1:N
-            m2 = (col - 1) ÷ N_z + 1
-            for idx in nzrange(op_sp, col)
-                m1 = (rows[idx] - 1) ÷ N_z + 1
-                m1 == m2 && continue
-                offnorm2[m1, m2] += abs2(vals[idx])
-            end
-        end
-        is_block_diag = all(<=(tol2), offnorm2)
+    if isnothing(fourier_dim) || isnothing(cheb_dim)
+        return bordered_inverse!(Matrix{ComplexF64}(op), false)
     end
 
-    # Build BC rows for boundary bordering (if any)
-    bc_rows_1d = Vector{Float64}[]
-    if !isempty(bcs) && !isnothing(cheb_dim)
-        spec = domain.coords[cheb_dim]
-        for bc in bcs
-            deriv_order = count_bc_deriv_order(bc.expr)
-            row = chebyshev_boundary_row(bc.side, deriv_order, N_z;
-                                         a=spec.lower, b=spec.upper)
-            push!(bc_rows_1d, row)
+    op_sp = sparse(op)
+    rows = rowvals(op_sp)
+    vals = nonzeros(op_sp)
+    for col in axes(op_sp, 2), idx in nzrange(op_sp, col)
+        if (col - 1) ÷ N_z != (rows[idx] - 1) ÷ N_z && !iszero(vals[idx])
+            return bordered_inverse!(Matrix{ComplexF64}(op_sp), false)
         end
     end
 
-    if is_block_diag
-        block = Matrix{ComplexF64}(undef, N_z, N_z)  # reused dense buffer
-        rows = rowvals(op_sp); vals = nonzeros(op_sp)
-        H_blocks = Vector{SparseMatrixCSC{ComplexF64, Int}}(undef, N_y)
-        zero_block = spzeros(ComplexF64, N_z, N_z)
-        for m in 0:N_y-1
-            rs = m * N_z + 1
-            fill!(block, zero(ComplexF64))
-            for col in rs:rs+N_z-1
-                for idx in nzrange(op_sp, col)
-                    block[rows[idx] - rs + 1, col - rs + 1] = vals[idx]
-                end
-            end
-
-            # Apply boundary bordering: replace last rows with BC rows
-            for (i, bc_row) in enumerate(bc_rows_1d)
-                row_idx = N_z - i + 1
-                block[row_idx, :] = ComplexF64.(bc_row)
-            end
-
-            # One LU does both the singularity test (via det of the factors,
-            # matching the old abs(det) < 1e-14 skip) and the inverse.
-            F = lu!(block, check=false)
-            if !issuccess(F) || abs(det(F)) < 1e-14
-                H_blocks[m + 1] = zero_block  # still singular after BCs (e.g., m=0 at k=0)
-                continue
-            end
-            H_blocks[m + 1] = sparse(inv(F))
+    block = zeros(ComplexF64, N_z, N_z)
+    inverses = Vector{SparseMatrixCSC{ComplexF64,Int}}(undef, nblocks)
+    for m in 0:nblocks-1
+        offset = m * N_z
+        fill!(block, 0)
+        for j in 1:N_z, idx in nzrange(op_sp, offset + j)
+            iszero(vals[idx]) && continue
+            block[rows[idx] - offset, j] = vals[idx]
         end
-        return blockdiag(H_blocks...)
-    else
-        # Non-block-diagonal: fall back to dense inverse
-        return sparse(Matrix(op_sp) \ Matrix(ComplexF64(1.0) * I, N, N))
+        # Preserve the zero-mode convention for singular Fourier blocks.
+        inverses[m+1] = bordered_inverse!(block, true)
     end
+    return blockdiag(inverses...)
 end
 
 """
@@ -1210,7 +1225,7 @@ function _discretize_operator(expr::ExprNode, dummy::Union{Symbol,Nothing}, prob
         else
             # Field param: build T-basis multiplication operator
             cheb_dim = _find_chebyshev_dim(domain)
-            isnothing(cheb_dim) && return ComplexF64.(spdiagm(0 => vec(val)))
+            isnothing(cheb_dim) && return _fourier_field_multiply(val, domain)
             return _field_multiply_T_lifted(expr, prob, N_per_var, cheb_dim, ctx)
         end
     elseif expr isa ConstNode
@@ -1395,135 +1410,74 @@ Build BC rows for the full system.
 Returns `(bc_info, rhs_values)` where `bc_info` is a vector of tuples:
 `(row_idx, k_powers, a_row, b_row)` — the A-side row, B-side row, and their k powers.
 
-For **algebraic BCs** (no eigenvalue): A row = boundary evaluation, B row = zeros, k_power = 0.
-For **dynamic BCs** (eigenvalue-dependent): the expression is split like an equation —
-eigenvalue terms go to B, the rest to A, with k-separation on both sides.
+A boundary residual `R(u) + σ M(u) = 0` contributes `A = R` and `B = -M`.
+Both sides retain their dependence on the transformed wavenumbers.
 """
 function build_bc_rows(prob::EVP, N_per_var::Int, N_total::Int)
-    domain = prob.domain
+    bc_info = Tuple{Int, KPowerKey, Vector{ComplexF64}, Vector{ComplexF64}}[]
+    rhs_values = ComplexF64[]
+    isempty(prob.bcs) && return bc_info, rhs_values
 
+    domain = prob.domain
     cheb_dim = _find_chebyshev_dim(domain)
     fourier_dim = _find_fourier_dim(domain)
-    N_z = isnothing(cheb_dim) ? N_per_var : domain.coords[cheb_dim].N
-    N_y = isnothing(fourier_dim) ? 1 : domain.coords[fourier_dim].N
-    @assert N_y * N_z == N_per_var "Grid mismatch: N_y=$N_y * N_z=$N_z != N_per_var=$N_per_var"
-
-    # Collect: (row_idx, k_powers, a_row_vec, b_row_vec)
-    bc_info = Tuple{Int, KPowerKey, Vector{ComplexF64}, Vector{ComplexF64}}[]
-    # Keep the RHS complex so an imaginary inhomogeneous BC (e.g. a direct
-    # add_bc!(..., 1im) that bypasses @bc's Float64 coercion) is still detected
-    # by the inhomogeneous-BC check rather than silently dropped to zero.
-    rhs_values = ComplexF64[]
+    N_y = isnothing(fourier_dim) ? 1 : get_N(domain, fourier_dim)
     bc_count = Dict{Symbol, Int}()
 
     for bc in prob.bcs
-        var_names = collect_var_names(bc.expr)
-        primary_var = prob.variables[1]
-        for v in prob.variables
-            if v in var_names
-                primary_var = v
-                break
-            end
-        end
-        var_idx = findfirst(==(primary_var), prob.variables)
-
+        bc.coord == cheb_dim || error("Boundary conditions require a resolved Chebyshev coordinate.")
+        N_z = get_N(domain, bc.coord)
+        N_z * N_y == N_per_var || error("Unsupported boundary grid layout")
+        expanded = expand_substitutions(bc.expr, prob.substitutions)
+        _has_linear_variable(expanded)
+        lowered = lower_derivatives(expanded, domain)
+        vars = collect_var_names(expanded)
+        primary = findfirst(v -> v in vars, prob.variables)
+        isnothing(primary) && error("Boundary condition must act on a declared variable: $expanded")
+        primary_var = prob.variables[primary]
         count = get(bc_count, primary_var, 0) + 1
+        count <= N_z || error("Too many boundary conditions for :$primary_var at resolution $N_z")
         bc_count[primary_var] = count
 
-        var_block_start = (var_idx - 1) * N_per_var
-        spec = domain.coords[bc.coord]
-
-        if !bc.is_dynamic
-            # Algebraic BC: A row = boundary eval, B row = zeros, k_power = 0
-            bc_row_1d = zeros(ComplexF64, N_z)
-            _build_bc_row_1d!(bc_row_1d, bc.expr, bc.side, bc.coord, prob;
-                              target_var=primary_var)
-
-            for m in 0:N_y-1
-                row_idx = var_block_start + m * N_z + (N_z - count + 1)
-                a_row = zeros(ComplexF64, N_total)
-                for (col_var_idx, col_var) in enumerate(prob.variables)
-                    col_row_1d = col_var == primary_var ? bc_row_1d : zeros(ComplexF64, N_z)
-                    col_var == primary_var ||
-                        _build_bc_row_1d!(col_row_1d, bc.expr, bc.side, bc.coord, prob;
-                                          target_var=col_var)
-                    col_start = (col_var_idx - 1) * N_per_var + m * N_z + 1
-                    a_row[col_start:col_start+N_z-1] = col_row_1d
-                end
-
-                push!(bc_info, (row_idx, (), a_row, zeros(ComplexF64, N_total)))
-                push!(rhs_values, ComplexF64(bc.rhs))
+        # Each matrix has one boundary row per output Fourier mode. Accumulate
+        # both sides of the boundary pencil for each independent wavenumber power.
+        blocks = Dict{KPowerKey, Tuple{Matrix{ComplexF64}, Matrix{ComplexF64}}}()
+        for term in separate_additive_terms(distribute_products(lowered))
+            mass = _contains_eigenvalue(term, prob.eigenvalue)
+            stripped = mass ? _strip_eigenvalue_from_term(term, prob.eigenvalue) : term
+            powers, reduced = extract_k_powers(stripped)
+            A, B = get!(blocks, powers) do
+                (zeros(ComplexF64, N_y, N_total), zeros(ComplexF64, N_y, N_total))
             end
-        else
-            # Dynamic BC: expression contains eigenvalue.
-            # Expand substitutions and lower derivatives, then split into
-            # eigenvalue-side (→ B) and remainder (→ A), with k-separation.
-            expr_expanded = expand_substitutions(bc.expr, prob.substitutions)
-            expr_lowered = lower_derivatives(expr_expanded, prob.domain)
-
-            # Separate additive terms and classify as eigenvalue or not
-            all_terms = separate_additive_terms(distribute_products(expr_lowered))
-
-            # For each term: is it eigenvalue-dependent?
-            # sigma * f(psi) → strip sigma, f(psi) goes to B
-            # g(psi)         → goes to A
-            a_terms_by_k = Dict{KPowerKey, Vector{ExprNode}}()
-            b_terms_by_k = Dict{KPowerKey, Vector{ExprNode}}()
-
-            for t in all_terms
-                if _contains_eigenvalue(t, prob.eigenvalue)
-                    # Strip eigenvalue from this term
-                    inner = _strip_eigenvalue_from_term(t, prob.eigenvalue)
-                    k_powers, reduced = extract_k_powers(inner)
-                    terms_list = get!(b_terms_by_k, k_powers, ExprNode[])
-                    push!(terms_list, reduced)
-                else
-                    k_powers, reduced = extract_k_powers(t)
-                    terms_list = get!(a_terms_by_k, k_powers, ExprNode[])
-                    push!(terms_list, reduced)
-                end
+            target = find_target_variable(reduced, prob.variables)
+            # Boundary equation R(u) + σ M(u) = 0 gives A = R and B = -M.
+            rows = mass ? B : A
+            scale = mass ? ComplexF64(-1) : ComplexF64(1)
+            samples = zeros(ComplexF64, N_z, N_y)
+            for y in 1:N_y
+                _build_bc_row_1d!(view(samples, :, y), reduced, bc.side, bc.coord, prob;
+                                  scale=scale, y=y)
             end
 
-            # Build 1D boundary rows for each k-power component
-            for m in 0:N_y-1
-                row_idx = var_block_start + m * N_z + (N_z - count + 1)
-                # Collect all k-powers from both A and B sides
-                all_k_powers = union(keys(a_terms_by_k), keys(b_terms_by_k))
-
-                for kp in all_k_powers
-                    a_row = zeros(ComplexF64, N_total)
-                    b_row = zeros(ComplexF64, N_total)
-
-                    # A-side terms for this k-power
-                    if haskey(a_terms_by_k, kp)
-                        for (col_var_idx, col_var) in enumerate(prob.variables)
-                            a_1d = zeros(ComplexF64, N_z)
-                            for term in a_terms_by_k[kp]
-                                _build_bc_row_1d!(a_1d, term, bc.side, bc.coord, prob;
-                                                  target_var=col_var)
-                            end
-                            col_start = (col_var_idx - 1) * N_per_var + m * N_z + 1
-                            a_row[col_start:col_start+N_z-1] = a_1d
-                        end
-                    end
-
-                    # B-side terms for this k-power
-                    if haskey(b_terms_by_k, kp)
-                        for (col_var_idx, col_var) in enumerate(prob.variables)
-                            b_1d = zeros(ComplexF64, N_z)
-                            for term in b_terms_by_k[kp]
-                                _build_bc_row_1d!(b_1d, term, bc.side, bc.coord, prob;
-                                                  target_var=col_var)
-                            end
-                            col_start = (col_var_idx - 1) * N_per_var + m * N_z + 1
-                            b_row[col_start:col_start+N_z-1] = b_1d
-                        end
-                    end
-
-                    push!(bc_info, (row_idx, kp, a_row, b_row))
-                    push!(rhs_values, ComplexF64(bc.rhs))
+            # Multiplication by the boundary coefficient in physical y becomes
+            # circular convolution in Fourier y. Uniform traces have only a DC block.
+            uniform = all(y -> view(samples, :, y) == view(samples, :, 1), 2:N_y)
+            modes = uniform ? view(samples, :, 1:1) : fft(samples, 2) ./ N_y
+            for shift in axes(modes, 2)
+                trace = view(modes, :, shift)
+                all(iszero, trace) && continue
+                for input in 0:N_y-1
+                    output = mod(input + shift - 1, N_y)
+                    offset = (target - 1) * N_per_var + input * N_z
+                    rows[output + 1, offset+1:offset+N_z] .+= trace
                 end
             end
+        end
+
+        for (powers, (A, B)) in blocks, m in 0:N_y-1
+            row = (primary - 1) * N_per_var + m * N_z + (N_z - count + 1)
+            push!(bc_info, (row, powers, A[m+1, :], B[m+1, :]))
+            push!(rhs_values, ComplexF64(bc.rhs))
         end
     end
 
@@ -1571,7 +1525,7 @@ Field parameters are evaluated at the boundary point to become scalar multiplier
 function _build_bc_row_1d!(row_vec::AbstractVector, expr::ExprNode,
                            side::Symbol, coord::Symbol, prob::EVP;
                            scale::ComplexF64=ComplexF64(1.0),
-                           target_var::Union{Symbol,Nothing}=nothing)
+                           target_var::Union{Symbol,Nothing}=nothing, y::Int=1)
     spec = prob.domain.coords[coord]
     N = spec.N
 
@@ -1605,32 +1559,32 @@ function _build_bc_row_1d!(row_vec::AbstractVector, expr::ExprNode,
         else
             distributed = _distribute_deriv(inner, coord, deriv_order)
             _build_bc_row_1d!(row_vec, distributed, side, coord, prob;
-                              scale=scale, target_var=target_var)
+                              scale=scale, target_var=target_var, y=y)
         end
 
     elseif expr isa BinaryOpNode && expr.op == :+
         _build_bc_row_1d!(row_vec, expr.left, side, coord, prob;
-                          scale=scale, target_var=target_var)
+                          scale=scale, target_var=target_var, y=y)
         _build_bc_row_1d!(row_vec, expr.right, side, coord, prob;
-                          scale=scale, target_var=target_var)
+                          scale=scale, target_var=target_var, y=y)
 
     elseif expr isa BinaryOpNode && expr.op == :-
         _build_bc_row_1d!(row_vec, expr.left, side, coord, prob;
-                          scale=scale, target_var=target_var)
+                          scale=scale, target_var=target_var, y=y)
         _build_bc_row_1d!(row_vec, expr.right, side, coord, prob;
-                          scale=-scale, target_var=target_var)
+                          scale=-scale, target_var=target_var, y=y)
 
     elseif expr isa BinaryOpNode && expr.op == :*
         # Try to resolve either side as a scalar (const, scalar param, or field at boundary)
-        lv = _try_bc_scalar(expr.left, side, coord, prob)
-        rv = _try_bc_scalar(expr.right, side, coord, prob)
+        lv = _try_bc_scalar(expr.left, side, coord, prob, y)
+        rv = _try_bc_scalar(expr.right, side, coord, prob, y)
 
         if !isnothing(lv)
             _build_bc_row_1d!(row_vec, expr.right, side, coord, prob;
-                              scale=scale * lv, target_var=target_var)
+                              scale=scale * lv, target_var=target_var, y=y)
         elseif !isnothing(rv)
             _build_bc_row_1d!(row_vec, expr.left, side, coord, prob;
-                              scale=scale * rv, target_var=target_var)
+                              scale=scale * rv, target_var=target_var, y=y)
         else
             error("BC multiplication must involve a scalar or field parameter: " *
                   "got $(expr.left) * $(expr.right)")
@@ -1638,7 +1592,7 @@ function _build_bc_row_1d!(row_vec::AbstractVector, expr::ExprNode,
 
     elseif expr isa UnaryOpNode && expr.op == :-
         _build_bc_row_1d!(row_vec, expr.expr, side, coord, prob;
-                          scale=-scale, target_var=target_var)
+                          scale=-scale, target_var=target_var, y=y)
 
     else
         error("Unsupported expression in BC: $(typeof(expr))")
@@ -1649,36 +1603,40 @@ end
 Try to evaluate a BC expression node as a scalar (complex).
 Handles: ConstNode, scalar ParamNode, field ParamNode (evaluated at boundary), negation, products of scalars.
 """
-function _try_bc_scalar(expr::ExprNode, side::Symbol, coord::Symbol, prob::EVP)::Union{ComplexF64, Nothing}
+function _try_bc_scalar(expr::ExprNode, side::Symbol, coord::Symbol, prob::EVP,
+                        y::Int=1)::Union{ComplexF64, Nothing}
     if expr isa ConstNode
         return ComplexF64(expr.value)
-    elseif expr isa ParamNode && haskey(prob.parameters, expr.name)
-        val = prob.parameters[expr.name]
-        if val isa Number
-            return ComplexF64(val)
-        else
-            # Field parameter: evaluate at the boundary point
-            spec = prob.domain.coords[coord]
-            x_ref = chebyshev_points(spec.N, spec.lower, spec.upper)
-            f_vals = Float64.(vec(val))
-            boundary_val = side == :left ? f_vals[end] : f_vals[1]  # CGL: first point is right (x=b)
-            return ComplexF64(boundary_val)
-        end
+    elseif expr isa ParamNode || expr isa DerivNode
+        order = expr isa DerivNode ? count_chained_derivs_any(expr, coord) : 0
+        field = expr isa DerivNode ? unwrap_chained_derivs_any(expr, coord) : expr
+        field isa ParamNode || return nothing
+        val = prob.parameters[field.name]
+        val isa Number && return order == 0 ? ComplexF64(val) : zero(ComplexF64)
+
+        spec = prob.domain.coords[coord]
+        n = spec.N
+        values = vec(val)
+        length(values) in (n, total_grid_size(prob.domain)) ||
+            error("Invalid boundary field size for :$(field.name)")
+        offset = length(values) == n ? 0 : (y - 1) * n
+        column = view(values, offset+1:offset+n)
+        order == 0 && return ComplexF64(side == :left ? last(column) : first(column))
+        trace = chebyshev_boundary_row(side, order, n; a=spec.lower, b=spec.upper)
+        return ComplexF64(dot(trace, chebyshev_coefficients(column)))
     elseif expr isa UnaryOpNode && expr.op == :-
-        inner = _try_bc_scalar(expr.expr, side, coord, prob)
+        inner = _try_bc_scalar(expr.expr, side, coord, prob, y)
         return isnothing(inner) ? nothing : -inner
-    elseif expr isa BinaryOpNode && expr.op == :*
-        l = _try_bc_scalar(expr.left, side, coord, prob)
-        r = _try_bc_scalar(expr.right, side, coord, prob)
-        return (isnothing(l) || isnothing(r)) ? nothing : l * r
+    elseif expr isa BinaryOpNode
+        l = _try_bc_scalar(expr.left, side, coord, prob, y)
+        r = _try_bc_scalar(expr.right, side, coord, prob, y)
+        (isnothing(l) || isnothing(r)) && return nothing
+        expr.op == :* && return l * r
+        expr.op == :+ && return l + r
+        expr.op == :- && return l - r
     end
     return nothing
 end
-
-
-# Note: The old _build_bc_row! function has been replaced by _build_bc_row_1d!
-# which operates on 1D Chebyshev rows and is replicated across Fourier modes
-# in build_bc_rows above.
 
 """Count chained DerivNodes in any direction (not just matching coord)."""
 function count_chained_derivs_any(expr::DerivNode, coord::Symbol)
@@ -1705,12 +1663,14 @@ end
 """
     _distribute_deriv(expr, coord, order)
 
-Distribute a derivative through a linear expression tree.
-dz(a*psi + b*phi) → a*dz(psi) + b*dz(phi).
-Wraps each VarNode leaf with `order` DerivNodes.
+Differentiate a linear boundary expression using the product rule. Derivatives
+of coefficient fields remain in the tree for evaluation at the boundary.
 """
 function _distribute_deriv(expr::ExprNode, coord::Symbol, order::Int)
-    if expr isa VarNode
+    order == 0 && return expr
+    if expr isa ConstNode
+        return ConstNode(0.0)
+    elseif expr isa VarNode || expr isa ParamNode
         # Wrap with derivative chain
         result = expr
         for _ in 1:order
@@ -1722,16 +1682,23 @@ function _distribute_deriv(expr::ExprNode, coord::Symbol, order::Int)
         right = _distribute_deriv(expr.right, coord, order)
         return BinaryOpNode(expr.op, left, right)
     elseif expr isa BinaryOpNode && expr.op == :*
-        # For scalar * expr, keep scalar outside: c * dz(expr)
-        if expr.left isa ConstNode || expr.left isa ParamNode
-            right = _distribute_deriv(expr.right, coord, order)
-            return BinaryOpNode(:*, expr.left, right)
-        elseif expr.right isa ConstNode || expr.right isa ParamNode
-            left = _distribute_deriv(expr.left, coord, order)
-            return BinaryOpNode(:*, left, expr.right)
-        else
-            error("Cannot distribute derivative through non-scalar product in BC: $expr")
+        if expr.left isa ConstNode
+            return BinaryOpNode(:*, expr.left, _distribute_deriv(expr.right, coord, order))
+        elseif expr.right isa ConstNode
+            return BinaryOpNode(:*, _distribute_deriv(expr.left, coord, order), expr.right)
         end
+        isempty(collect_var_names(expr.left)) || isempty(collect_var_names(expr.right)) ||
+            error("Cannot distribute derivative through nonlinear product in BC: $expr")
+
+        # Leibniz rule, including normal derivatives of spatially varying coefficients.
+        terms = map(0:order) do k
+            left = _distribute_deriv(expr.left, coord, k)
+            right = _distribute_deriv(expr.right, coord, order - k)
+            term = BinaryOpNode(:*, left, right)
+            c = binomial(order, k)
+            c == 1 ? term : BinaryOpNode(:*, ConstNode(c), term)
+        end
+        return reduce((a, b) -> BinaryOpNode(:+, a, b), terms)
     elseif expr isa DerivNode
         # Derivative of a different coordinate inside: d_coord^order(d_other(psi))
         # Distribute the outer derivative through, keeping the inner one intact
@@ -1784,6 +1751,7 @@ function discretize(prob::EVP; augment_derived::Bool=true,
                     coeff_tol::Float64=0.0)
     (0.0 <= coeff_tol < 1.0) || throw(ArgumentError("coeff_tol=$(coeff_tol) must be in [0, 1)"))
     validate_problem(prob)
+    source_problem = prob
 
     # Augmented (descriptor) form: rewrite derived variables into regular
     # variables + constraint equations so the assembled operator stays sparse
@@ -1820,8 +1788,14 @@ function discretize(prob::EVP; augment_derived::Bool=true,
     for eq in prob.equations
         rhs_exp = expand_substitutions(eq.rhs, prob.substitutions)
         lhs_exp = expand_substitutions(eq.lhs, prob.substitutions)
+        _has_linear_variable(rhs_exp)
+        _has_linear_variable(lhs_exp)
         rhs_low = lower_derivatives(rhs_exp, prob.domain)
         lhs_low = lower_derivatives(lhs_exp, prob.domain)
+        if !_contains_eigenvalue(lhs_low, prob.eigenvalue) && lhs_low != ConstNode(0)
+            # An algebraic equality contributes RHS - LHS to the A row.
+            rhs_low = BinaryOpNode(:-, rhs_low, lhs_low)
+        end
         push!(eq_lowered_rhs, rhs_low)
         push!(eq_lowered_lhs, lhs_low)
 
@@ -1846,6 +1820,8 @@ function discretize(prob::EVP; augment_derived::Bool=true,
             SubstitutionNode(dvar.operator_name, [VarNode(:_dummy_)]),
             prob.substitutions
         )
+        _has_linear_variable(op_expr)
+        _has_linear_variable(expand_substitutions(dvar.rhs, prob.substitutions))
         op_expr_lowered = lower_derivatives(op_expr, prob.domain)
 
         # Separate operator into k-independent and k-dependent parts
@@ -1923,10 +1899,10 @@ function discretize(prob::EVP; augment_derived::Bool=true,
 
         if has_eigenvalue
             lhs_inner = strip_eigenvalue(lhs_lowered)
-            lhs_var_idx = find_target_variable(lhs_inner, prob.variables)
             lhs_terms = separate_by_k_power(lhs_inner)
 
             for kt in lhs_terms
+                lhs_var_idx = find_target_variable(kt.expr, prob.variables)
                 mat = discretize_expr(kt.expr, prob, N_per_var, eq_order, ctx)
                 if restricted
                     _scatter_block_rows!(B_buffers, kt.k_powers, mat, eq_idx, lhs_var_idx,
@@ -1971,6 +1947,19 @@ function discretize(prob::EVP; augment_derived::Bool=true,
         if abs(rhs) > 0.0
             error("Inhomogeneous boundary condition (rhs = $rhs) is not supported " *
                   "for eigenvalue problems. Use homogeneous BCs (rhs == 0).")
+        end
+    end
+
+    # Each legacy contribution is coeff * H(k) * rhs. Eliminate its tau
+    # rows once in coeff, before either serial or distributed assembly.
+    if !isempty(derived_caches) && !isempty(bc_info)
+        block_bc_rows = Dict{Int,Set{Int}}()
+        for (row, _, _, _) in bc_info
+            eq, local_row = divrem(row - 1, N_per_var)
+            push!(get!(Set{Int}, block_bc_rows, eq + 1), local_row + 1)
+        end
+        for dc in values(derived_caches), (eq, _, _, coeff, _) in dc.terms
+            haskey(block_bc_rows, eq) && _zero_sparse_rows!(coeff, block_bc_rows[eq])
         end
     end
 
@@ -2031,7 +2020,7 @@ function discretize(prob::EVP; augment_derived::Bool=true,
 
     return DiscretizationCache(A_components, B_components, derived_caches,
                                N_total, N_per_var, N_vars, prob.domain,
-                               derived_var_order, row_range, ReconstructMemo())
+                               derived_var_order, row_range, ReconstructMemo(), source_problem)
 end
 
 """

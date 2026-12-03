@@ -55,8 +55,8 @@ asking for the smallest-magnitude eigenvalue.
 - **`mat_solver`** (default `:mumps`) — parallel direct solver for the inner factorization
   (`:mumps`, `:superlu_dist`, `:petsc`); **`eps_type`** (default `:krylovschur`) the SLEPc EPS.
 
-Results come back sorted nearest the shift (`results[i].eigenvalues[1]` is the mode at `σ`);
-reorder with `sort_evals(λ, Χ, :R)` for the largest growth rate.
+With `:LM`, results are ordered by distance to the shift. Extremal selectors require an
+invertible mass matrix and order results by the requested real or imaginary component.
 
 ```julia
 solve(cache, k_values; sigma_0 = 0.5, nev = 3, which = :LR, mat_solver = :mumps)

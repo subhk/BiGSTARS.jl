@@ -32,6 +32,21 @@ function lower_derivatives(expr::ExprNode, domain::Domain)
     end
 end
 
+"""Return whether an expanded expression contains an unknown. Reject nonlinear products."""
+function _has_linear_variable(expr::ExprNode)::Bool
+    if expr isa BinaryOpNode
+        left = _has_linear_variable(expr.left)
+        right = _has_linear_variable(expr.right)
+        if expr.op == :* && left && right
+            throw(ArgumentError("Nonlinear product of unknowns in eigenvalue problem: $expr"))
+        end
+        return left || right
+    elseif expr isa DerivNode || expr isa UnaryOpNode
+        return _has_linear_variable(expr.expr)
+    end
+    return expr isa VarNode
+end
+
 """Check if tree contains a WavenumberNode."""
 function contains_wavenumber(expr::ExprNode)
     expr isa WavenumberNode && return true

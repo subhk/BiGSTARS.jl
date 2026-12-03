@@ -65,43 +65,22 @@ function sort_eigenvalues!(λ::Vector, Χ::Matrix, by::Symbol; rev::Bool=true,
     return λ[idx], Χ[:, idx]
 end
 
-"""
-    _filter_physical_modes(λ, Χ, B; rtol=1e-6) -> (λ, Χ)
-
-Drop infinite/spurious modes of a generalized pencil `A x = λ B x` with a singular
-`B` (descriptor / augmented-derived systems): physical modes have `‖Bχ‖` of `O(1)`,
-spurious ones ≈ 0. No-op for a non-singular `B`. Never returns an empty set (falls
-back to the inputs), so callers always get a usable result.
-"""
-function _filter_physical_modes(λ::AbstractVector, Χ::AbstractMatrix, B; rtol::Float64=1e-6)
-    (isempty(λ) || size(Χ, 2) == 0) && return λ, Χ
-    BX = B * Χ   # one sparse×dense product instead of a mat-vec (+ temp) per mode
-    masses = Vector{Float64}(undef, size(Χ, 2))
-    @inbounds for i in 1:size(Χ, 2)
-        masses[i] = norm(view(BX, :, i)) / max(norm(view(Χ, :, i)), eps())
+# Validate each finite eigenpair against its own images under A and B. A small
+# mass can simply reflect equation units. Scaling by max(1, |λ|) treats near-zero
+# eigenvalues with an absolute tolerance and limits overflow for large λ.
+function _mode_residual_norms(λ, ax, bx)
+    scale = max(1.0, abs(λ))
+    residual = 0.0
+    for i in eachindex(ax, bx)
+        residual = max(residual, abs(ax[i] / scale - (λ / scale) * bx[i]))
     end
-    scale = maximum(masses)
-    scale == 0.0 && return λ, Χ
-    keep = findall(>(rtol * scale), masses)
-    isempty(keep) && return λ, Χ
-    return λ[keep], Χ[:, keep]
+    return [residual, maximum(abs, ax; init=0.0) / scale, maximum(abs, bx; init=0.0)]
 end
 
-"""
-    _keep_by_mass(masses; rtol=1e-6) -> Vector{Int}
-
-Indices of physical modes from precomputed per-mode masses `‖Bχᵢ‖/‖χᵢ‖`: keep
-those above `rtol · maximum(masses)` (drop singular-B infinite modes, mass ≈ 0).
-The keep-rule of `_filter_physical_modes`, but on masses computed distributedly.
-Keeps everything when the set is empty / all-zero / nothing would survive.
-"""
-function _keep_by_mass(masses::AbstractVector{<:Real}; rtol::Float64=1e-6)
-    isempty(masses) && return Int[]
-    scale = maximum(masses)
-    scale == 0.0 && return collect(eachindex(masses))
-    keep = findall(>(rtol * scale), masses)
-    isempty(keep) && return collect(eachindex(masses))
-    return keep
+function _is_finite_mode(λ, norms, tol)
+    residual, scaled_a, mass = norms
+    return isfinite(λ) && all(isfinite, norms) && mass > 0 &&
+           residual <= max(sqrt(tol), sqrt(eps(Float64))) * (scaled_a + mass)
 end
 
 """

@@ -148,7 +148,7 @@ The inverse is computed per-wavenumber using sparse block-diagonal inversion (O(
 
 ### Dynamic BCs (eigenvalue-dependent)
 
-When a BC contains the eigenvalue symbol, the DSL automatically splits it into A-side and B-side rows:
+A boundary residual `R(psi) + sigma*M(psi) = 0` contributes the rows `A = R` and `B = -M` to the generalized eigenproblem.
 
 ```julia
 # Eady buoyancy boundary condition:
