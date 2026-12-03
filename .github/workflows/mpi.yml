@@ -63,7 +63,10 @@ jobs:
             --with-fortran-bindings=0 \
             --with-debugging=0 \
             --download-mumps --download-scalapack \
-            --download-metis --download-parmetis
+            --download-metis --download-parmetis || {
+              tail -n 300 configure.log
+              exit 1
+            }
           make PETSC_DIR=$PETSC_DIR PETSC_ARCH=$PETSC_ARCH all
           # SLEPc
           cd "${{ github.workspace }}"
