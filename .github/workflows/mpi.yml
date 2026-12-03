@@ -58,11 +58,13 @@ jobs:
           curl -L https://web.cels.anl.gov/projects/petsc/download/release-snapshots/petsc-${PETSC_VERSION}.tar.gz | tar xz
           mv petsc-${PETSC_VERSION} "$PETSC_DIR"
           cd "$PETSC_DIR"
+          # The pinned ScaLAPACK uses function declarations whose meaning changed in C23.
           ./configure PETSC_ARCH=$PETSC_ARCH \
             --with-scalar-type=complex \
             --with-fortran-bindings=0 \
             --with-debugging=0 \
             --download-mumps --download-scalapack \
+            --download-scalapack-cmake-arguments=-DCMAKE_C_STANDARD=17 \
             --download-metis --download-parmetis || {
               tail -n 300 configure.log
               exit 1
