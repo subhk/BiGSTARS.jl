@@ -47,6 +47,9 @@ jobs:
 
       - name: Build PETSc (complex) and SLEPc
         if: steps.cache-petsc.outputs.cache-hit != 'true'
+        env:
+          # PETSc 3.22's METIS declares CMake 2.8 compatibility, which CMake 4 rejects.
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           export PETSC_DIR=${{ github.workspace }}/petsc
           export SLEPC_DIR=${{ github.workspace }}/slepc
