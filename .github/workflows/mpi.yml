@@ -47,6 +47,9 @@ jobs:
 
       - name: Build PETSc (complex) and SLEPc
         if: steps.cache-petsc.outputs.cache-hit != 'true'
+        env:
+          # PETSc 3.22's METIS declares CMake 2.8 compatibility, which CMake 4 rejects.
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           export PETSC_DIR=${{ github.workspace }}/petsc
           export SLEPC_DIR=${{ github.workspace }}/slepc
@@ -55,12 +58,17 @@ jobs:
           curl -L https://web.cels.anl.gov/projects/petsc/download/release-snapshots/petsc-${PETSC_VERSION}.tar.gz | tar xz
           mv petsc-${PETSC_VERSION} "$PETSC_DIR"
           cd "$PETSC_DIR"
+          # The pinned ScaLAPACK uses function declarations whose meaning changed in C23.
           ./configure PETSC_ARCH=$PETSC_ARCH \
             --with-scalar-type=complex \
             --with-fortran-bindings=0 \
             --with-debugging=0 \
             --download-mumps --download-scalapack \
-            --download-metis --download-parmetis
+            --download-scalapack-cmake-arguments=-DCMAKE_C_STANDARD=17 \
+            --download-metis --download-parmetis || {
+              tail -n 300 configure.log
+              exit 1
+            }
           make PETSC_DIR=$PETSC_DIR PETSC_ARCH=$PETSC_ARCH all
           # SLEPc
           cd "${{ github.workspace }}"
