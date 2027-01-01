@@ -14,9 +14,15 @@ function build_docs(root=@__DIR__; prettyurls=get(ENV, "CI", "false") == "true",
     # The examples need complex PETSc and SLEPc. Render static code in both
     # Literate and Documenter, leaving execution to the MPI tests.
     for example in ("Stone1971.jl", "Eady.jl", "rRBC.jl")
+        # Keep the published example self-contained even though the serial
+        # validation tests share its reference check.
+        preprocess = example == "rRBC.jl" ?
+            s -> replace(s, "include(\"rRBC_check.jl\")" =>
+                chomp(read(joinpath(root, "..", "examples", "rRBC_check.jl"), String))) :
+            identity
         Literate.markdown(joinpath(root, "..", "examples", example),
                           joinpath(root, "src", "literated");
-                          flavor=Literate.DocumenterFlavor(), execute=false,
+                          flavor=Literate.DocumenterFlavor(), execute=false, preprocess,
                           postprocess=s -> replace(s, r"```@example[^\n]*" => "```julia"))
     end
 

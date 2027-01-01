@@ -58,7 +58,7 @@ return empty markers. Guard post-processing with `MPI.Comm_rank(MPI.COMM_WORLD) 
 | `Δσ₀`         | `0.2`          | Initial shift increment                                 |
 | `incre`       | `1.2`          | Increment growth factor                                 |
 | `ϵ`           | `nothing`      | Relative agreement at 1e-5 by default, absolute if supplied |
-| `manage_init` | `true`         | Let `solve` call `SlepcInitialize` on first use         |
+| `manage_init` | `true`         | Let `solve` manage PETSc and SLEPc [startup and shutdown](mpi.md#Usage) |
 | `verbose`     | `false`        | Print per-attempt progress on rank 0                    |
 
 ## Results

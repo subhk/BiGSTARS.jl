@@ -4,7 +4,7 @@
 #
 # `solve` manages SlepcInitialize itself (the static solver options go into the
 # PETSc options database at init time), so this script does not call it.
-# PetscWrap/SlepcWrap are imported only to ACTIVATE the BiGSTARSMPIExt extension
+# Import PetscWrap/SlepcWrap to activate the BiGSTARSMPIExt extension
 # (which provides the real `solve`). Use `import`, NOT `using`: PetscWrap exports
 # `solve`, which would shadow BiGSTARS.solve used below.
 using BiGSTARS
@@ -12,6 +12,7 @@ using MPI
 import PetscWrap, SlepcWrap
 using Test
 using LinearAlgebra
+include("check_shutdown.jl")
 
 # ── Analytic reference (no serial solver exists anymore) ──────────────────────
 # σ u = -dx²u - dz²u, u(0)=u(1)=0 on z∈[0,1], at wavenumber k.

@@ -273,16 +273,11 @@ function check_rRBC(result, k_val, Ra_theory = 189.7)
     end
     isempty(physical) && error("No positive real Rayleigh number at k=$k_val")
     sort!(physical; by=real)
-    print_evals(physical)
-
     Ra_numerical = real(first(physical))
     relative_error = abs(Ra_numerical - Ra_theory) / Ra_theory
-    @printf "Numerical critical Ra: %1.4e\n" Ra_numerical
-    @printf "Critical Ra from Chandrasekhar (1961): %1.4e\n" Ra_theory
-    @printf "Relative error: %1.4e\n" relative_error
     relative_error < 1e-2 ||
         error("Critical Rayleigh number disagrees at k=$k_val (got $Ra_numerical, expected $Ra_theory)")
-    return true
+    return (; physical, Ra_numerical, Ra_theory, relative_error)
 end
 
 function solve_rRBC(k_val::Float64)
@@ -290,7 +285,12 @@ function solve_rRBC(k_val::Float64)
     results = solve(cache, [k_val]; sigma_0=10.0, nev=10, which=:LM)
     # Only rank 0 has populated results.
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return true
-    return check_rRBC(only(results), k_val)
+    (; physical, Ra_numerical, Ra_theory, relative_error) = check_rRBC(only(results), k_val)
+    print_evals(physical)
+    @printf "Numerical critical Ra: %1.4e\n" Ra_numerical
+    @printf "Critical Ra from Chandrasekhar (1961): %1.4e\n" Ra_theory
+    @printf "Relative error: %1.4e\n" relative_error
+    return true
 end
 ````
 

@@ -109,4 +109,10 @@ if rank == 0
     end
 end
 @test !MPI.Finalized()
+# MPI.jl 0.19 has no pre-finalize hooks. Close the solver stack before
+# finalizing our own MPI session, without triggering a second cleanup at exit.
+SlepcWrap.SlepcFinalize()
+PetscWrap.PetscFinalize()
 MPI.Finalize()
+@test MPI.Finalized()
+@test_throws ArgumentError solve(cache, ks; sigma_0=10.0)

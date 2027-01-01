@@ -104,6 +104,7 @@ const _SLEPC_INITED = Ref(false)
 const _SLEPC_OPTS = Ref{String}("")
 
 function _ensure_mpi_initialized()
+    MPI.Finalized() && throw(ArgumentError("MPI has already been finalized"))
     MPI.Initialized() && return
     # The MPI.jl 0.19 exit hook calls jl_current_exception without the task
     # argument required by Julia 1.11+. Use Julia's public exit code instead.
@@ -117,6 +118,44 @@ function _ensure_mpi_initialized()
         end
     else
         MPI.Init()
+    end
+    return nothing
+end
+
+# The registered wrappers do not both expose these queries. Inspect the
+# native state so a caller's pre-initialized library stays caller-owned.
+function _petsc_initialized()
+    flag = Ref{Cint}(0)
+    err = ccall((:PetscInitialized, PetscWrap.libpetsc), Cint, (Ref{Cint},), flag)
+    iszero(err) || error("PetscInitialized failed with code $err")
+    return !iszero(flag[])
+end
+
+function _slepc_initialized()
+    flag = Ref{Cint}(0)
+    err = ccall((:SlepcInitialized, SlepcWrap.libslepc), Cint, (Ref{Cint},), flag)
+    iszero(err) || error("SlepcInitialized failed with code $err")
+    return !iszero(flag[])
+end
+
+function _init_library!(initialized, start, stop, opts)
+    initialized() && return
+    if hasmethod(start, Tuple{String}, (:finalize_atexit,))
+        start(opts; finalize_atexit=false)
+    else
+        start(opts)
+    end
+    # Both hook stacks run in reverse registration order. PETSc is started
+    # separately, so SlepcFinalize alone will not release it.
+    cleanup = () -> initialized() && stop()
+    if isdefined(MPI, :add_finalize_hook!)
+        MPI.add_finalize_hook!(cleanup)
+    else
+        # MPI.jl 0.19 has no finalize hooks. Register after MPI.Init so
+        # cleanup precedes MPI.Finalize on normal, collective shutdown.
+        atexit() do code
+            iszero(code) && !MPI.Finalized() && cleanup()
+        end
     end
     return nothing
 end
@@ -554,13 +593,9 @@ function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache, k_values;
     end
     if manage_init
         if !_SLEPC_INITED[]
-            # SlepcInitialize is *documented* to call PetscInitialize, but with some
-            # SLEPc/SlepcWrap builds PETSc is left uninitialized (PetscInitialized()
-            # == false), so the first matrix creation fails with PETSc error 98 (wrong state).
-            # Initialize PETSc explicitly first (idempotent — SlepcInitialize skips
-            # re-init when PETSc is already up), then SLEPc.
-            PetscInitialize(opts)
-            SlepcInitialize(opts)
+            # Some SLEPc builds require explicit PETSc initialization.
+            _init_library!(_petsc_initialized, PetscInitialize, PetscFinalize, opts)
+            _init_library!(_slepc_initialized, SlepcInitialize, SlepcFinalize, opts)
             _SLEPC_INITED[] = true
             _SLEPC_OPTS[] = opts
         elseif opts != _SLEPC_OPTS[]

@@ -1,6 +1,7 @@
 # Run the actual documentation example. A converged eigenpair can still be
 # on a different branch when the shift is too close to a neutral mode.
 using Test, LinearAlgebra
+include("check_shutdown.jl")
 
 page = joinpath(@__DIR__, "..", "..", "docs", "src", "index.md")
 section = split(read(page, String), "## Quick Start"; limit=2)[2]

@@ -161,6 +161,9 @@ jobs:
         with:
           version: '1'
 
+      - name: Check rotating convection validation errors outside MPI
+        run: julia --startup-file=no test/test_rrbc.jl
+
       - name: Check the Quick Start, Eady, Stone and rotating convection in a fresh project
         env:
           JULIA_PKG_PRECOMPILE_AUTO: "0"
@@ -187,14 +190,4 @@ jobs:
           '
           mpiexec --oversubscribe -n 2 julia --project="$project" examples/Eady.jl
           mpiexec --oversubscribe -n 2 julia --project="$project" examples/Stone1971.jl
-          mpiexec --oversubscribe -n 2 julia --project="$project" -e '
-            using Test
-            include("examples/rRBC.jl")
-            if MPI.Comm_rank(MPI.COMM_WORLD) == 0
-                mode = (; converged=true, eigenvalues=ComplexF64[189.7])
-                @test_throws ErrorException check_rRBC(mode, 1e-6, 100.0)
-                @test_throws ErrorException check_rRBC((; mode..., converged=false), 1e-6)
-                rejected = (; converged=true, eigenvalues=ComplexF64[NaN, Inf, -1, 189.7+im])
-                @test_throws ErrorException check_rRBC(rejected, 1e-6)
-            end
-          '
+          mpiexec --oversubscribe -n 2 julia --project="$project" examples/rRBC.jl
