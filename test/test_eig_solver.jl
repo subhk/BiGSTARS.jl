@@ -7,6 +7,28 @@ using LinearAlgebra
 # backend-independent spectral utilities that still ship in the package.
 
 @testset "Eigen utilities (retained)" begin
+    @testset "Rank retry batches against the original target" begin
+        prefer(a, b) = BiGSTARS._prefer_target_batch(a, b, 350., 2, 1e-10)
+        @test prefer([355.], Float64[])
+        @test !prefer([483.], [355.])
+        @test prefer([355., 270.], [355.])
+        @test !prefer([355. - 1e-12, 483.], [355., 270.])
+        @test prefer([355., 355.], [355., 270.])
+        @test !prefer([355., 355.], [355., 355.])
+        @test prefer([350.0 + 2im], [349.0 + 3im])
+        for a in (1e-200, 1e-12, 1e-9, 1.0, 1e200)
+            closer, farther = [0.8005a], [1.201a]
+            @test BiGSTARS._prefer_target_batch(closer, farther, a, 1, 1e-10)
+            @test !BiGSTARS._prefer_target_batch(farther, closer, a, 1, 1e-10)
+        end
+        @test BiGSTARS._prefer_target_batch([0.,1e-12], [0.,2e-12], 0., 2, 1e-10)
+        @test BiGSTARS._prefer_target_batch([-1e308], [-1.5e308], 1e308, 1, 1e-10)
+        λ = ComplexF64[-1.5e308,-1e308,1.1e308]
+        sorted, vectors = BiGSTARS.sort_eigenvalues!(λ, Matrix(1.0I,3,3), :nearest; σ=1e308)
+        @test sorted == reverse(λ)
+        @test vectors == reverse(Matrix(1.0I,3,3); dims=2)
+    end
+
     @testset "sort_eigenvalues! :nearest requires σ" begin
         @test_throws ArgumentError BiGSTARS.sort_eigenvalues!(
             ComplexF64[1.0, 2.0], Matrix{ComplexF64}(I, 2, 2), :nearest)

@@ -130,19 +130,19 @@ html.theme--catppuccin-frappe {
   font-size: 1.08rem;
 }
 
-.bigstars-actions,
+.bigstars-actions > p,
 .bigstars-card-grid,
-.bigstars-path {
+.bigstars-path > ol {
   display: grid;
   gap: 1rem;
 }
 
-.bigstars-actions {
+.bigstars-actions > p {
   grid-template-columns: repeat(auto-fit, minmax(180px, max-content));
   margin-top: 1.35rem;
 }
 
-.bigstars-button {
+.bigstars-actions a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -154,13 +154,13 @@ html.theme--catppuccin-frappe {
   text-decoration: none !important;
 }
 
-.bigstars-button.primary {
+.bigstars-actions a:first-child {
   color: white !important;
   background: linear-gradient(135deg, var(--bigstars-blue), var(--bigstars-teal));
   box-shadow: 0 10px 25px rgba(34, 111, 159, 0.26);
 }
 
-.bigstars-button.secondary {
+.bigstars-actions a:last-child {
   color: var(--bigstars-blue) !important;
   background: rgba(255, 255, 255, 0.58);
 }
@@ -191,13 +191,18 @@ html.theme--catppuccin-frappe {
   font-size: 0.95rem;
 }
 
-.bigstars-path {
+.bigstars-path > ol {
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  list-style: none;
+  padding: 0;
   counter-reset: docs-path;
   margin: 1.1rem 0 2rem;
 }
 
-.bigstars-step {
+.bigstars-path li {
+  margin: 0;
+  color: var(--bigstars-muted);
+  font-size: 0.94rem;
   position: relative;
   padding: 1rem 1rem 1rem 3.2rem;
   border: 1px solid var(--bigstars-border);
@@ -205,7 +210,7 @@ html.theme--catppuccin-frappe {
   background: linear-gradient(180deg, var(--bigstars-panel), transparent);
 }
 
-.bigstars-step::before {
+.bigstars-path li::before {
   counter-increment: docs-path;
   content: counter(docs-path);
   position: absolute;
@@ -221,14 +226,11 @@ html.theme--catppuccin-frappe {
   font-weight: 800;
 }
 
-.bigstars-step a {
+.bigstars-path li a {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 1rem;
   font-weight: 800;
-}
-
-.bigstars-step p {
-  margin: 0.25rem 0 0;
-  color: var(--bigstars-muted);
-  font-size: 0.94rem;
 }
 
 @media (max-width: 640px) {
@@ -237,7 +239,7 @@ html.theme--catppuccin-frappe {
     border-radius: 18px;
   }
 
-  .bigstars-actions {
+  .bigstars-actions > p {
     grid-template-columns: 1fr;
   }
 }

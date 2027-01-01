@@ -153,19 +153,15 @@ using Test
     end
 
     @testset "Augmented derived var with a real operator (analytic)" begin
-        # Genuine operator-defined derived variable that the legacy inverse path
-        # CANNOT handle (the 1D _sparse_block_inverse ignores BCs, leaving dz²
-        # singular). Augmentation keeps v as an unknown with its BCs as real rows.
-        #   σψ = v,  dz²v = ψ on z∈[0,1],  v(0)=v(1)=0, ψ(0)=ψ(1)=0
-        #   ⇒ σ·dz²ψ = ψ,  ψ=sin(nπz)  ⇒  σ = -1/(nπ)².  Smallest |σ| = -1/π².
+        # Augmentation keeps v as an unknown with its BCs as separate rows.
+        #   σψ = v,  dz²v = ψ on z∈[0,1],  v(0)=v(1)=0 (so σψ=0 at both ends)
+        #   ⇒ σ·dz²ψ = ψ,  ψ=sin(nπz)  ⇒  σ = -1/(nπ)².
         domain = Domain(z=Chebyshev(N=32, lower=0.0, upper=1.0))
         prob = EVP(domain, variables=[:psi], eigenvalue=:sigma)
         @derive prob v dz(dz(v)) = psi
         @derive_bc prob v left(v) == 0
         @derive_bc prob v right(v) == 0
         @equation prob sigma * psi == v
-        @bc prob left(psi) == 0
-        @bc prob right(psi) == 0
 
         cache = discretize(prob; augment_derived=true)
         @test cache.N_vars == 2
@@ -188,8 +184,6 @@ using Test
         @derive_bc prob v left(v) == 0
         @derive_bc prob v right(v) == 0
         @equation prob sigma * psi == v
-        @bc prob left(psi) == 0
-        @bc prob right(psi) == 0
 
         cache = discretize(prob; augment_derived=true)
         A, B = assemble(cache, 0.0)
@@ -217,8 +211,6 @@ using Test
             @derive_bc prob v left(v) == 0
             @derive_bc prob v right(v) == 0
             @equation prob sigma * psi == v
-            @bc prob left(psi) == 0
-            @bc prob right(psi) == 0
             discretize(prob; augment_derived=true)
         end
         A, _ = assemble(mkc(64), 0.0)
@@ -233,13 +225,8 @@ using Test
         @derive_bc prob v left(v) == 0
         @derive_bc prob v right(v) == 0
         @equation prob sigma * psi == v
-        @bc prob left(psi) == 0
-        @bc prob right(psi) == 0
 
-        # Default (no kwarg) now augments → v is a real variable block.
-        # (This operator-defined derived var with BCs is exactly the case the
-        # legacy `augment_derived=false` inverse path cannot build — so the
-        # default flip also makes such problems solvable for the first time.)
+        # By default v gets its own block, including both boundary rows.
         cache = discretize(prob)
         @test cache.derived_var_order == [:v]
         @test cache.N_vars == 2
@@ -252,7 +239,7 @@ using Test
         prob = EVP(domain, variables=[:w, :zeta], eigenvalue=:sigma)
         @derive prob v dx(dx(v)) + dy(dy(v)) = -dy(dz(w)) + dx(zeta)
         @equation prob sigma * w == v - dz(dz(w))
-        @equation prob sigma * zeta == dz(w)
+        @equation prob sigma * zeta == dz(w) + dz(dz(zeta))
         @bc prob left(w) == 0
         @bc prob right(w) == 0
         @bc prob left(dz(zeta)) == 0
@@ -299,8 +286,6 @@ using Test
         @derive_bc prob v left(v) == 0
         @derive_bc prob v right(v) == 0
         @equation prob sigma * psi == v
-        @bc prob left(psi) == 0
-        @bc prob right(psi) == 0
         cache = discretize(prob)
         A, B = assemble(cache, 0.0)
         F = eigen(Matrix(A), Matrix(B))
@@ -325,7 +310,7 @@ using Test
         Y, Z = meshgrid(domain, :y, :z)
         prob[:U] = vec(@. tanh(Z) * cos(2π * Y))
         @equation prob sigma * w == -dz(dz(w)) - dy(dy(w))
-        @equation prob sigma * zeta == dz(w)
+        @equation prob sigma * zeta == dz(w) + dz(dz(zeta))
         @bc prob left(w) == 0
         @bc prob right(w) == 0
         @bc prob left(dz(zeta)) == 0
@@ -372,7 +357,7 @@ using Test
         prob = EVP(domain, variables=[:w, :zeta], eigenvalue=:sigma)
         @derive prob v dx(dx(v)) + dy(dy(v)) = dy(dz(w)) - dx(zeta)
         @equation prob sigma * w == v - dz(dz(w))
-        @equation prob sigma * zeta == dz(w)
+        @equation prob sigma * zeta == dz(w) + dz(dz(zeta))
         @bc prob left(w) == 0
         @bc prob right(w) == 0
         @bc prob left(dz(zeta)) == 0

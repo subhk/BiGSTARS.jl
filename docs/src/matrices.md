@@ -1,6 +1,8 @@
 # Spectral Operators
 
-BiGSTARS.jl uses **coefficient-space spectral methods** for fully sparse operator matrices. All resolved directions operate in spectral coefficient space — no dense matrices anywhere in the system.
+BiGSTARS.jl builds sparse generalized eigenvalue matrices in spectral coefficient
+space. Individual basis conversions and the legacy inverse for a derived
+variable can require dense intermediate matrices.
 
 ## Chebyshev Direction: Ultraspherical Method
 
@@ -20,7 +22,9 @@ For non-periodic (bounded) directions, BiGSTARS uses the ultraspherical spectral
 - Uses the identity: T_m * T_n = (T_{|m-n|} + T_{m+n})/2
 - Almost-banded: banded when f is smooth (coefficients decay rapidly)
 
-All operators are **sparse** — the assembled GEVP matrices remain sparse throughout.
+By default the cutoff for negligible multiplication coefficients scales with
+the field magnitude. An explicit `tol` on a low-level multiplication operator
+is an absolute threshold.
 
 ### Equation Assembly
 
@@ -56,17 +60,18 @@ y = Fourier(N=60, L=1.0)                     # keyword form (equivalent, domain 
 ### API
 
 ```julia
-# Low-level (used internally by the DSL):
-D0 = differentiation_operator(0, N)   # D_0: T -> C^(1)
-D1 = differentiation_operator(1, N)   # D_1: C^(1) -> C^(2)
-S0 = conversion_operator(0, N)        # S_0: T -> C^(1)
-S1 = conversion_operator(1, N)        # S_1: C^(1) -> C^(2)
-Mf = multiplication_operator(f_coeffs, N)  # M_f in T basis
+using BiGSTARS
+N = 16
+domain = Domain(z=Chebyshev(N, [0,1]))
+z = gridpoints(domain, :z)
+c = chebyshev_coefficients(z.^2)
+f = to_physical(c, domain, :z; x=z)
 
-# Grid and transforms:
-x = chebyshev_points(N, a, b)         # Chebyshev-Gauss-Lobatto points on [a,b]
-c = chebyshev_coefficients(f_values)  # DCT: values -> T coefficients
-f = chebyshev_evaluate(c, x)          # Clenshaw: T coefficients -> values
+D0 = BiGSTARS.differentiation_operator(0, N)   # T -> C^(1)
+D1 = BiGSTARS.differentiation_operator(1, N)   # C^(1) -> C^(2)
+S0 = BiGSTARS.conversion_operator(0, N)        # T -> C^(1)
+S1 = BiGSTARS.conversion_operator(1, N)        # C^(1) -> C^(2)
+Mf = BiGSTARS.multiplication_operator(c, N)
 ```
 
 ## Fourier Direction: Coefficient Space
@@ -87,32 +92,65 @@ where m_j are the wavenumbers [0, 1, ..., N/2-1, -N/2, ..., -1].
 
 Pointwise multiplication becomes circular convolution in coefficient space — a circulant matrix. For smooth fields, this is effectively banded.
 
+On a Fourier-only grid, `discretize(prob; coeff_tol=t)` retains shifts with
+magnitude greater than `max(t, 1e-14)` times the largest coefficient across
+the entire field. The default `t = 0.0` removes roundoff relative to the
+field scale. This preserves small physical multipliers under rescaling.
+`@compute` applies the same cutoff to sampled coefficients.
+
+On a Fourier–Chebyshev grid, each Fourier shift has a vector of Chebyshev
+coefficients. The solver keeps shifts whose Euclidean norm exceeds `t`
+times the largest such norm. It makes this decision before converting to
+the equation basis, so the same field retains the same shifts in equations,
+derived variables and `@compute`. For example, `1 + 0.2z cos(y)` has shift
+norms 1 and 0.1 on `[-1,1]`. A cutoff of 0.07 keeps both side modes, while
+0.12 removes them. A separate relative cutoff removes roundoff.
+
 ### API
 
 ```julia
-# Low-level (used internally by the DSL):
-D = fourier_diff_operator(N, L, p)          # p-th derivative, diagonal
-Mf = fourier_multiply_operator(f_hat, N)    # circulant multiplication
-
-# Grid:
-x = fourier_points(N, L)                    # N equally-spaced points on [0, L)
+using BiGSTARS
+N, L = 16, 2π
+x = fourier_points(N, L)
+f_hat = to_coefficients(cos.(x), :fourier)
+D = BiGSTARS.fourier_diff_operator(N, L, 1)
+Mf = BiGSTARS.fourier_multiply_operator(f_hat, N)
 ```
 
 ## Boundary Conditions: Boundary Bordering
 
-BCs are applied via **boundary bordering**: the last rows of the banded operator matrix are replaced with BC rows. This preserves the sparse structure.
+BiGSTARS uses **boundary bordering**. In each Fourier output mode, a
+condition replaces one of the last rows of an equation block. The solver
+clears that row in every wavenumber component of both matrices before
+inserting the boundary residual. In the pencil `A - σ B`, a condition
+`R + σ M = 0` supplies the rows `A = R` and `B = -M`.
 
-In coefficient space, evaluating at a boundary means:
+To estimate the number of rows to replace, BiGSTARS matches each unknown
+to a different equation, maximizing the sum of normal derivative orders.
+For instance, `s*u = -dz(dz(u))` together with `v = dz(u)` has order two.
+Conditions on `v` replace two rows in the first equation and leave the
+definition of the flux intact. Extra conditions cannot replace rows in
+that diagnostic identity. This estimate uses the structure of the
+equations. Cancellations in the interior operators can change the actual
+order.
+
+On the reference interval, the endpoint values follow directly from the
+Chebyshev coefficients.
 - psi(-1) = sum_n (-1)^n c_n (left boundary)
 - psi(+1) = sum_n c_n (right boundary)
 
-For derivative BCs, evaluate the derivative polynomial at the boundary.
+For an interval `[a,b]`, the derivative of order `p` includes the factor
+`(2/(b-a))^p`. Its value at the lower endpoint for polynomial `T_n`
+is `(-1)^(n+p)` times its value at the upper endpoint. Physical samples
+from `gridpoints` run from `b` to `a`, so the first sample is the right
+boundary. For a coefficient that varies along the periodic direction,
+its endpoint values couple Fourier modes by circular convolution.
 
 ### Generalized BC Form
 
-The most general linear BC: alpha_0*psi + alpha_1*dz(psi) + alpha_2*dz(dz(psi)) + ... = g
+A homogeneous boundary condition can combine values and derivatives, as in `alpha_0*psi + alpha_1*dz(psi) + alpha_2*dz(dz(psi)) = 0`.
 
-This covers Dirichlet, Neumann, Robin, higher-order, coupled, and inhomogeneous BCs — all through the same mechanism.
+Dirichlet, Neumann, Robin, higher-order, coupled, and eigenvalue-dependent conditions must all be homogeneous.
 
 ### API
 
@@ -123,5 +161,5 @@ This covers Dirichlet, Neumann, Robin, higher-order, coupled, and inhomogeneous 
 @bc left(3*psi + dz(psi)) = 0   # Robin
 @bc right(dz(dz(psi))) = 0      # Higher-order
 @bc left(psi + b) = 0           # Coupled
-@bc right(psi) = 1.0            # Inhomogeneous
+@bc left(psi + b, z, b) = 0     # Coupled, assigned to the b equation
 ```

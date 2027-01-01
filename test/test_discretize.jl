@@ -8,9 +8,9 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
 
 @testset "Discretize and Assemble" begin
 
-    @testset "COO accumulation helpers" begin
+    @testset "Sparse block accumulation" begin
         N_per_var = 3; N_total = 6
-        buffers = Dict{BiGSTARS.KPowerKey, BiGSTARS._COOBuf}()
+        buffers = Dict{BiGSTARS.KPowerKey, BiGSTARS._Component}()
 
         # Two blocks at the SAME key and SAME block position (eq 1, var 1) must SUM.
         m1 = sparse([1, 2], [1, 2], ComplexF64[1.0, 2.0], 3, 3)
@@ -213,8 +213,6 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
         @derive_bc prob v left(v) == 0
         @derive_bc prob v right(v) == 0
         @equation prob sigma * u == v
-        @bc prob left(u) == 0
-        @bc prob right(u) == 0
         cache = discretize(prob)
         Np = cache.N_per_var
         ev = rand(ComplexF64, cache.N_total)
@@ -440,10 +438,8 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
     end
 
     @testset "discretize allocation stays bounded (no += churn)" begin
-        # Measured green ratio ≈ 25.14×; old += churn was ~35×+ of component
-        # bytes per bucket, giving a ratio far above 38. THRESHOLD = 38 =
-        # ceil(25.14 * 1.5) provides headroom above COO path while still
-        # catching any regression to the churn pattern.
+        # Also cover the coupled field case, where the multiplier may
+        # connect every pair of Fourier modes.
         dom = Domain(x = FourierTransformed(),
                      y = Fourier(12, [0.0, 2π]),
                      z = Chebyshev(8, [0.0, 1.0]))
@@ -461,10 +457,10 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
         cache  = discretize(prob)
         steady = (sum(nnz, values(cache.A_components)) +
                   sum(nnz, values(cache.B_components))) * 16   # ComplexF64 = 16 bytes
-        @test bytes < 38 * steady   # green ratio ≈ 25.14×; old += churn was ~35×+ → ratio >> 38
+        @test bytes < 38 * steady
     end
 
-    @testset "_scatter_block_rows! == _scatter_block! row-slice" begin
+    @testset "Restricted block assembly equals the full row slice" begin
         Npv, Nvars = 4, 3
         N = Npv * Nvars
         mat = sparse(ComplexF64[ (10i + j) for i in 1:Npv, j in 1:Npv ])  # dense-ish block
@@ -472,13 +468,13 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
         eq_idx, var_idx = 2, 3
 
         # full scatter → N×N reference
-        full_bufs = Dict{BiGSTARS.KPowerKey, BiGSTARS._COOBuf}()
+        full_bufs = Dict{BiGSTARS.KPowerKey, BiGSTARS._Component}()
         BiGSTARS._scatter_block!(full_bufs, key, mat, eq_idx, var_idx, Npv)
         full = BiGSTARS._finalize_components(full_bufs, N)[key]
 
         for (rs, re) in ((0, N), (Npv, 2Npv), (0, Npv), (5, 7), (2Npv, N), (3, 3))
-            bufs = Dict{BiGSTARS.KPowerKey, BiGSTARS._COOBuf}()
-            BiGSTARS._scatter_block_rows!(bufs, key, mat, eq_idx, var_idx, Npv, rs, re)
+            bufs = Dict{BiGSTARS.KPowerKey, BiGSTARS._Component}()
+            BiGSTARS._scatter_block!(bufs, key, mat, eq_idx, var_idx, Npv, rs)
             got = BiGSTARS._finalize_components(bufs, re - rs, N)
             ref = full[(rs+1):re, :]
             got_mat = haskey(got, key) ? got[key] : spzeros(ComplexF64, re - rs, N)
@@ -503,8 +499,6 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
         @derive_bc p2 v left(v) == 0
         @derive_bc p2 v right(v) == 0
         @equation p2 sigma * psi == v
-        @bc p2 left(psi) == 0
-        @bc p2 right(psi) == 0
         @test BiGSTARS._discretize_n_total(p2; augment_derived=true) ==
               discretize(p2; augment_derived=true).N_total
         @test BiGSTARS._discretize_n_total(p2; augment_derived=true) == 2 * 12  # psi + v, 12 cheb pts
@@ -524,7 +518,7 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
             dom = Domain(x=FourierTransformed(), y=Fourier(8,[0.0,1.0]), z=Chebyshev(8,[0.0,1.0]))
             p = EVP(dom, variables=[:w,:zeta], eigenvalue=:sigma)
             @equation p sigma * w == -dz(dz(w)) - dx(dx(w)) + zeta
-            @equation p sigma * zeta == dz(w) - dy(dy(zeta))
+            @equation p sigma * zeta == dz(w) + dz(dz(zeta)) - dy(dy(zeta))
             @bc p left(w) == 0;       @bc p right(w) == 0
             @bc p left(dz(zeta)) == 0; @bc p right(dz(zeta)) == 0
             p
@@ -536,8 +530,6 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
             @derive_bc p v left(v) == 0
             @derive_bc p v right(v) == 0
             @equation p sigma * psi == v
-            @bc p left(psi) == 0
-            @bc p right(psi) == 0
             p
         end
         function mk_dynbc()   # dynamic BC with an x-derivative → a non-() B key absent from all eqs
@@ -553,7 +545,7 @@ using BiGSTARS: conversion_operator, differentiation_operator, get_conversion_op
             p = EVP(dom, variables=[:w,:zeta], eigenvalue=:sigma)
             @derive p v dx(dx(v)) + dy(dy(v)) = dy(dz(w)) - dx(zeta)
             @equation p sigma * w == v - dz(dz(w))
-            @equation p sigma * zeta == dz(w)
+            @equation p sigma * zeta == dz(w) + dz(dz(zeta))
             @bc p left(w) == 0; @bc p right(w) == 0
             @bc p left(dz(zeta)) == 0; @bc p right(dz(zeta)) == 0
             p

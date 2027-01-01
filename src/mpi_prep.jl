@@ -1,24 +1,85 @@
 # ==============================================================================
 # mpi_prep.jl - Pure-Julia matrix preparation for the distributed SLEPc backend.
 #
-# No PETSc/SLEPc/MPI dependency: these helpers convert a serially-assembled
-# SparseMatrixCSC into row-major CSR (0-based, PETSc convention) and extract
-# contiguous row-blocks for scatter to MPI ranks. Unit-tested without PETSc;
-# the package extension (ext/BiGSTARSMPIExt.jl) consumes their output.
+# Assemble owned rows directly in PETSc's zero-based CSR format. The MPI
+# extension consumes the arrays, but unit tests need no native libraries.
 # ==============================================================================
 
-"""
-    _to_csr(A::SparseMatrixCSC) -> (rowptr::Vector{Int32}, colind::Vector{Int32}, vals::Vector)
+# Visit columns in ascending order. Each row's last insertion is also its
+# accumulator for any other contributions at the same (row, column).
+struct _CSRBuilder{C,V}
+    seen::Vector{Int32}
+    rowptr::Vector{Int32}
+    colind::C
+    vals::V
+end
 
-Convert `A` to 0-based CSR arrays (PETSc convention). Implemented by transposing
-into CSC of `Aᵀ`, whose column storage is exactly the row storage of `A`, so the
-per-row column indices come out sorted and contiguous.
-"""
+@inline function _add_entry!(dest::_CSRBuilder, col, row, value)
+    if dest.seen[row] != col
+        dest.seen[row] = col
+        j = dest.rowptr[row] += Int32(1)
+        if dest.colind !== nothing
+            dest.colind[j] = col - 1
+            dest.vals[j] = value
+        end
+    elseif dest.colind !== nothing
+        dest.vals[dest.rowptr[row]] += value
+    end
+    return nothing
+end
+
+function _build_csr(visit, seen, ncols, ::Type{T}) where T
+    ncols <= typemax(Int32) || throw(OverflowError("CSR column indices exceed Int32"))
+    nrows = length(seen)
+    rowptr = zeros(Int32, nrows + 1)
+    visit(_CSRBuilder(fill!(seen, 0), rowptr, nothing, nothing))
+    total = 0
+    for row in 1:nrows
+        count = rowptr[row]
+        rowptr[row] = total
+        total += count
+        total <= typemax(Int32) || throw(OverflowError("CSR row offsets exceed Int32"))
+    end
+
+    # Use each row's start as a moving cursor, then restore the starts by
+    # shifting the final (exclusive) end positions one place to the right.
+    colind = Vector{Int32}(undef, total)
+    vals = Vector{T}(undef, total)
+    visit(_CSRBuilder(fill!(seen, 0), rowptr, colind, vals))
+    for row in nrows:-1:1
+        rowptr[row + 1] = rowptr[row]
+    end
+    rowptr[1] = 0
+    return rowptr, colind, vals
+end
+
+"""Convert a sparse matrix to zero-based CSR without a sparse transpose."""
 function _to_csr(A::SparseMatrixCSC)
-    At = sparse(transpose(A))          # CSC of Aᵀ == CSR of A; fresh, so no copies needed
-    rowptr = Int32.(At.colptr .- 1)    # 0-based
-    colind = Int32.(At.rowval .- 1)    # 0-based column indices
-    return rowptr, colind, At.nzval
+    return _build_csr(Vector{Int32}(undef, size(A, 1)), size(A, 2), eltype(A)) do dest
+        for col in axes(A, 2), i in nzrange(A, col)
+            _add_entry!(dest, col, rowvals(A)[i], nonzeros(A)[i])
+        end
+    end
+end
+
+function _component_csr(part::_Component, seen, ncols)
+    return _build_csr(seen, ncols, ComplexF64) do dest
+        for col in 1:ncols
+            _add_column!(dest, part, col, nothing)
+        end
+    end
+end
+
+function _assemble_csr(cache, k::Float64, rstart::Integer, rend::Integer)
+    A, B = _pencil_blocks(cache, _k_values(cache, k), Int(rstart), Int(rend))
+    seen = Vector{Int32}(undef, rend - rstart)
+    rows = _component_csr(A, seen, cache.N_total), _component_csr(B, seen, cache.N_total)
+    # Validate actual weighted values. A union template's temporary
+    # unweighted sums can overflow even when the requested pencil is finite.
+    for csr in rows
+        _check_entries(last(csr))
+    end
+    return rows
 end
 
 """
@@ -80,60 +141,58 @@ function _csr_block_nnz_split(rowptr::AbstractVector{<:Integer},
     return d_nnz, o_nnz
 end
 
-"""
-    _union_pattern(components, rstart, rend, N) -> SparseMatrixCSC{Float64,Int}
-
-Union sparsity pattern of all k-power `components` (`Dict{KPowerKey,SparseMatrixCSC}`) over
-the owned global rows `[rstart,rend)`, as an `nrows×N` real sparse matrix (positive values via
-`abs.` accumulation — so additive overlap never cancels a structural nonzero). Every
-per-wavenumber matrix is `Σ c_p(k)·components[p]`, whose pattern ⊆ this union. Pure-Julia.
-"""
-function _union_pattern(components, rstart::Integer, rend::Integer, N::Integer)
-    nrows = rend - rstart
-    nrows ≥ 0 || throw(ArgumentError("rend ($rend) < rstart ($rstart)"))
-    U = spzeros(Float64, nrows, N)
-    for (_, M) in components
-        block = size(M, 1) == nrows ? M : M[(rstart + 1):rend, :]   # restricted vs full cache
-        U = U + abs.(block)
-    end
-    return U
+# A sweep needs just one CSR pattern, a values buffer and one cursor per local
+# row. Keep the union of all powers, including structurally stored zeros.
+struct _UnionCSR
+    rowptr::Vector{Int32}
+    colind::Vector{Int32}
+    vals::Vector{ComplexF64}
+    cursor::Vector{Int32}
+    rstart::Int
 end
 
-"""
-    _union_block_nnz(components, rstart, rend, N) -> (d_nnz, o_nnz)
-
-PETSc `d_nnz`/`o_nnz` for the union pattern (see [`_union_pattern`](@ref)) — so a Mat
-preallocated from these counts covers every wavenumber's per-k pattern (no mid-insert growth
-when refilling values in place). May over-count by structural zeros (conservative — safe for
-preallocation). Pure-Julia.
-"""
-function _union_block_nnz(components, rstart::Integer, rend::Integer, N::Integer)
-    U = _union_pattern(components, rstart, rend, N)
-    rowptr, colind, _ = _to_csr(U)
-    return _csr_block_nnz_split(rowptr, colind, 0, rend - rstart, rstart, rend)
-end
-
-"""
-    _union_template(components, rstart, rend, N) -> SparseMatrixCSC{ComplexF64,Int}
-
-The union pattern with explicit zeros. Fill its values at each wavenumber with
-[`_fill_union_values!`](@ref) before inserting all its entries into PETSc.
-"""
 function _union_template(components, rstart::Integer, rend::Integer, N::Integer)
-    U = _union_pattern(components, rstart, rend, N)
-    return SparseMatrixCSC(size(U, 1), size(U, 2), U.colptr, U.rowval,
-                           zeros(ComplexF64, length(U.nzval)))
+    0 <= rstart <= rend <= N || throw(ArgumentError("Invalid union row range [$rstart,$rend)"))
+    nrows = Int(rend - rstart)
+    part = _component_blocks(components, nothing, rstart, rend, N)
+    cursor = Vector{Int32}(undef, nrows)
+    rowptr, colind, vals = _component_csr(part, cursor, Int(N))
+    return _UnionCSR(rowptr, colind, fill!(vals, 0), cursor, rstart)
 end
 
-"""Copy a wavenumber's values into its union template, including zeros at absent entries."""
-function _fill_union_values!(template::SparseMatrixCSC, rows::SparseMatrixCSC)
-    fill!(nonzeros(template), 0)
-    for col in axes(rows, 2), idx in nzrange(rows, col)
-        value = nonzeros(rows)[idx]
-        iszero(value) && continue
-        template[rowvals(rows)[idx], col] = value
+function _union_block_nnz(work::_UnionCSR)
+    n = length(work.cursor)
+    return _csr_block_nnz_split(work.rowptr, work.colind, 0, n, work.rstart, work.rstart + n)
+end
+
+"""Sum k-power components directly into a sweep's fixed CSR storage."""
+function _fill_union_values!(work::_UnionCSR, components, k_vals)
+    fill!(work.vals, 0)  # a power can vanish at the next k, including at k=0
+    n = length(work.cursor)
+    for (powers, M) in components
+        weight = _k_coeff(powers, k_vals)
+        (iszero(weight) || nnz(M) == 0) && continue
+        offset = size(M, 1) == n ? 0 : work.rstart
+        copyto!(work.cursor, 1, work.rowptr, 1, n)
+        # Each CSC walk visits a given row's columns in ascending order, so
+        # its cursor only moves forward through the union for this component.
+        for col in axes(M, 2), i in nzrange(M, col)
+            row = rowvals(M)[i] - offset
+            1 <= row <= n || continue
+            j = work.cursor[row] + 1
+            last = work.rowptr[row + 1]
+            while j <= last && work.colind[j] < col - 1
+                j += 1
+            end
+            j <= last && work.colind[j] == col - 1 ||
+                throw(ArgumentError("Component entry outside the CSR union pattern"))
+            work.cursor[row] = j
+            value = nonzeros(M)[i]
+            work.vals[j] += isone(weight) ? value : weight * value
+        end
     end
-    return template
+    _check_entries(work.vals)
+    return work
 end
 
 """
@@ -148,6 +207,24 @@ function _group_indices(nk::Integer, ngroups::Integer, group_id::Integer)
     return Int[i for i in 1:nk if (i - 1) % ngroups == group_id]
 end
 
+# Normalize the entire sweep before any rank starts its subset. A conversion
+# failure on just one group would strand its peers in the result gather.
+function _sweep_wavenumbers(cache, values)
+    ks = Vector{Float64}(undef, length(values))
+    for (i, k) in enumerate(values)
+        ks[i] = _wavenumber(k)
+        if !isempty(cache.boundary_forms) || !isempty(cache.order_checks)
+            _check_boundary_wavenumber(cache, _k_values(cache, ks[i]))
+        end
+        # A scalar sweep uses the same k for every transformed direction.
+        # Check powers even on ranks where a component has no stored rows.
+        for components in (cache.A_components, cache.B_components), powers in keys(components)
+            _k_coeff(powers, ks[i])
+        end
+    end
+    return ks
+end
+
 """
     _petsc_ownership(N, nproc, rank) -> (rstart, rend)
 
@@ -156,8 +233,8 @@ PETSc's default contiguous row split (`PETSC_DECIDE`) for an `N`-row object over
 `N % nproc` ranks. Returns the 0-based half-open owned range `[rstart, rend)`.
 Pure-Julia replica of PETSc's `PetscSplitOwnership`, so a rank's owned rows can be
 computed WITHOUT a PETSc probe (and unit-tested without MPI). The PETSc matrix
-built later uses the same split; `assemble_rows` asserts the resulting range
-matches the cache's `row_range`.
+built later uses the same split. The solver checks both matrices against
+the cache's `row_range` before insertion.
 """
 function _petsc_ownership(N::Integer, nproc::Integer, rank::Integer)
     base = N ÷ nproc
@@ -177,9 +254,12 @@ re-targeting zero). Pure-Julia, so the adaptive-σ logic is unit-tested without
 PETSc. Mirrors the schedule the old serial solver used.
 """
 function _sigma_schedule(σ₀::Real, n_tries::Integer, Δσ₀::Real, incre::Real)
+    n_tries >= 0 || throw(ArgumentError("n_tries must be nonnegative"))
     base = abs(σ₀) > 0 ? abs(σ₀) : 1.0
     up = Float64[Δσ₀ * incre^(i - 1) * base for i in 1:n_tries]
-    return vcat(Float64(σ₀), σ₀ .+ up, σ₀ .- up)
+    shifts = vcat(Float64(σ₀), σ₀ .+ up, σ₀ .- up)
+    all(isfinite, shifts) || throw(ArgumentError("All target shifts must be finite"))
+    return shifts
 end
 
 # Map BiGSTARS `which` to a SLEPc EPS option. `:LM` means "nearest the shift",
@@ -206,8 +286,12 @@ verifies the solve.
 function _eps_options(; nev, which, tol, maxiter, ncv, mat_solver, eps_type,
                       reuse_factorization::Bool=false)
     haskey(_WHICH_OPT, which) || throw(ArgumentError("unsupported which=$which"))
+    isfinite(tol) && tol > 0 || throw(ArgumentError("tol must be finite and positive"))
     transform = which === :LM ? "sinvert" : "shift"
-    opts = "-eps_type $(eps_type) " *
+    # Julia uses SIGSEGV to synchronize GC across threads. Letting PETSc
+    # install and then pop its handlers resets Julia's handler to SIG_DFL.
+    opts = "-no_signal_handler " *
+           "-eps_type $(eps_type) " *
            "-eps_gen_non_hermitian " *                # generalized non-Hermitian pencil (EPS_GNHEP)
            "-eps_nev $(nev) " *
            "-eps_tol $(tol) " *
@@ -294,7 +378,8 @@ function restrict_cache_rows(cache, rstart::Integer, rend::Integer)
     return DiscretizationCache(_slice_rows(cache.A_components), _slice_rows(cache.B_components),
         cache.derived_caches, cache.N_total, cache.N_per_var, cache.N_vars,
         cache.domain, cache.derived_var_order, (Int(rstart), Int(rend)),
-        ReconstructMemo(), cache.source_problem)
+        ReconstructMemo(cache.reconstruct_memo.coeff_tol), cache.source_problem, cache.boundary_forms,
+        cache.order_checks)
 end
 
 """
@@ -303,92 +388,11 @@ end
 Owned-row slice of the assembled pencil: each is an `(rend-rstart) × N_total`
 `SparseMatrixCSC` equal to `assemble(cache,k)[rstart+1:rend, :]`, built WITHOUT
 materializing any full N×N matrix. `rstart`/`rend` are 0-based half-open global rows.
-Mirrors `_assemble` (discretize.jl) term-by-term, sliced to the owned rows.
 When `cache.row_range` is set (restricted cache), the k-components are already
 sliced and are summed directly; the requested range must match exactly.
 """
-function assemble_rows(cache, k::Float64,
-                       rstart::Integer, rend::Integer)
-    N = cache.N_total
-    (0 ≤ rstart ≤ rend ≤ N) ||
-        throw(ArgumentError("row range [$rstart,$rend) out of [0,$N]"))
-    if cache.row_range !== nothing
-        cache.row_range == (Int(rstart), Int(rend)) ||
-            throw(ArgumentError("requested rows ($rstart,$rend) ≠ cache.row_range $(cache.row_range)"))
-    end
-    sliced = cache.row_range === nothing          # full cache → slice; restricted → use as-is
-    k_vals = _k_values(cache, k)
-    nrows = rend - rstart
-    N_per_var = cache.N_per_var
-
-    # Accumulate scaled COO triplets per pencil and build each with ONE sparse()
-    # call (duplicates summed), instead of a fresh full-size sparse `+` per
-    # component. With a full cache the row restriction happens during the
-    # triplet walk — no intermediate row-slice matrix is materialized.
-    function _gather(components)
-        I = Int[]; J = Int[]; V = ComplexF64[]
-        for (kp, M) in components
-            c = _k_coeff(kp, k_vals); c == 0.0 && continue
-            rows = rowvals(M); vals = nonzeros(M)
-            for col in 1:size(M, 2)
-                for idx in nzrange(M, col)
-                    g = rows[idx]
-                    if sliced
-                        (rstart < g <= rend) || continue
-                        push!(I, g - rstart)
-                    else
-                        push!(I, g)
-                    end
-                    push!(J, col)
-                    push!(V, c == 1.0 ? vals[idx] : c * vals[idx])
-                end
-            end
-        end
-        return sparse(I, J, V, nrows, N)
-    end
-    A_rows = _gather(cache.A_components)
-    B_rows = _gather(cache.B_components)
-
-    AI = Int[]; AJ = Int[]; AV = ComplexF64[]
-    for (_, dc) in cache.derived_caches
-        isempty(dc.terms) && continue
-        # Skip H(k) entirely (block inverses — the dominant cost) when none of this
-        # derived variable's equation row-blocks intersect the owned slice.
-        any(dc.terms) do (eq_idx, _, total_kp, _, _)
-            bs = (eq_idx - 1) * N_per_var
-            max(bs, rstart) < min(bs + N_per_var, rend) && _k_coeff(total_kp, k_vals) != 0.0
-        end || continue
-        op_k = dc.op_k0
-        for (kp, mat) in dc.op_k_components
-            c = _k_coeff(kp, k_vals); c == 0.0 && continue
-            op_k = op_k + c * mat
-        end
-        H_k = _sparse_block_inverse(op_k, cache.domain; bcs=dc.bcs)
-        for (eq_idx, var_idx, total_kp, coeff_mat, rhs_mat) in dc.terms
-            w = _k_coeff(total_kp, k_vals); w == 0.0 && continue
-            # Restrict to the owned rows BEFORE the triple product: only the owned
-            # slice of coeff_mat enters, so per-rank work/memory for derived terms
-            # scales with the owned row count, not the full block size.
-            bs = (eq_idx - 1) * N_per_var
-            lo = max(bs, rstart); hi = min(bs + N_per_var, rend)
-            lo < hi || continue
-            combined = (coeff_mat[(lo - bs + 1):(hi - bs), :] * H_k) * rhs_mat
-            row_off = lo - rstart
-            col_off = (var_idx - 1) * N_per_var
-            rows = rowvals(combined); vals = nonzeros(combined)
-            for col in 1:size(combined, 2)
-                for idx in nzrange(combined, col)
-                    push!(AI, rows[idx] + row_off)
-                    push!(AJ, col + col_off)
-                    push!(AV, w * vals[idx])
-                end
-            end
-        end
-    end
-    if !isempty(AV)
-        A_rows = A_rows + sparse(AI, AJ, AV, nrows, N)
-    end
-    return A_rows, B_rows
+function assemble_rows(cache, k::Float64, rstart::Integer, rend::Integer)
+    return _assemble_pencil(cache, _k_values(cache, k), Int(rstart), Int(rend))
 end
 
 """
@@ -403,8 +407,8 @@ function _assemble_B_full(cache, k::Float64)
         throw(ArgumentError("_assemble_B_full needs a full (unrestricted) cache; got " *
             "row_range=$(cache.row_range). Its B_components are row-sliced — use assemble_rows."))
     k_vals = _k_values(cache, k)
+    _check_boundary_wavenumber(cache, k_vals)
     N = cache.N_total
-    I = Int[]; J = Int[]; V = ComplexF64[]
-    _append_component_triplets!(I, J, V, cache.B_components, k_vals)
-    return sparse(I, J, V, N, N)
+    B = _component_blocks(cache.B_components, k_vals, 0, N, N)
+    return _build_component(B, N, N)
 end

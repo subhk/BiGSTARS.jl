@@ -1,6 +1,6 @@
 using Test
 using BiGSTARS
-using BiGSTARS: VarNode, ParamNode, ConstNode, EigenvalueNode, WavenumberNode,
+using BiGSTARS: ExprNode, VarNode, ParamNode, ConstNode, EigenvalueNode, WavenumberNode,
                 DerivNode, BinaryOpNode, UnaryOpNode, SubstitutionNode
 using LinearAlgebra
 using SparseArrays
@@ -241,7 +241,7 @@ using SparseArrays
         # prob_ref=nothing path); rhs references a variable.
         @derive prob v 3.0 * dz(dz(v)) + alpha * v = psi
         @test haskey(prob.derived_vars, :v)
-        @test haskey(prob.substitutions, :_derive_v)
+        @test haskey(prob.substitutions, prob.derived_vars[:v].operator_name)
     end
 
     @testset "discretize: matrix-valued parameter operator" begin

@@ -57,8 +57,8 @@ return empty markers. Guard post-processing with `MPI.Comm_rank(MPI.COMM_WORLD) 
 | `n_tries`     | `8`            | Adaptive-σ retry attempts each side of σ₀               |
 | `Δσ₀`         | `0.2`          | Initial shift increment                                 |
 | `incre`       | `1.2`          | Increment growth factor                                 |
-| `ϵ`           | `1e-5`         | Successive-eigenvalue convergence tolerance             |
-| `manage_init` | `true`         | Let `solve` call `SlepcInitialize` on first use         |
+| `ϵ`           | `nothing`      | Relative agreement at 1e-5 by default, absolute if supplied |
+| `manage_init` | `true`         | Let `solve` manage PETSc and SLEPc [startup and shutdown](mpi.md#Usage) |
 | `verbose`     | `false`        | Print per-attempt progress on rank 0                    |
 
 ## Results
@@ -70,7 +70,7 @@ struct SolverResults
     converged::Bool
     method_used::Symbol               # :Slepc
     final_shift::Float64              # accepted shift
-    iterations::Int                   # number of σ attempts
+    iterations::Int                   # shifts recorded, including skipped retries
     solve_time::Float64
     history::ConvergenceHistory       # per-attempt shifts / convergence / λ₁
 end
@@ -90,17 +90,36 @@ so eigenvalues `λ` closest to `σ` become the dominant `μ`. SLEPc factorizes
 `(A - σB)` with the chosen parallel direct solver (`mat_solver`) and runs
 Krylov–Schur on the transformed operator.
 
-If the eigenvalue at the shift is not yet stable, `solve` retries a geometric
-schedule of nearby shifts (the same schedule the package has always used):
+For `which=:LM`, the solver starts at `σ₀ = sigma_0` and tries nearby
+shifts on a geometric schedule.
 
 ```julia
-up   = [Δσ₀ * incre^(i-1) * abs(σ₀) for i in 1:n_tries]
+base = iszero(σ₀) ? 1.0 : abs(σ₀)
+up   = [Δσ₀ * incre^(i-1) * base for i in 1:n_tries]
 schedule = vcat(σ₀, σ₀ .+ up, σ₀ .- up)
 ```
 
-Each attempt registers the operators with SLEPc, sets the new target, and runs a fresh
-eigensolve. Rank 0 sorts the accepted eigenpairs by distance to the current shift and
-stops when successive leading eigenvalues agree within `ϵ`.
+Each solve targets its own shift. The leading mode at that shift goes into
+`history.eigenvalues`. By default, two successive leading eigenvalues must
+differ by less than `1e-5` times the larger magnitude to stop retries early.
+Two zeros agree. A numeric `ϵ` specifies an absolute tolerance in eigenvalue
+units. Set `ϵ=0` to disable early stopping. An attempt that returns no valid
+mode resets the comparison. If the first attempt returns no mode, the
+solver searches both sides of the target before stopping early.
+
+Rank 0 compares complete batches against the original `sigma_0`
+and returns one batch ordered by distance to that target. Comparisons
+scale the distance tolerance to the target and the two candidate modes.
+Changing units preserves the ordering of the same batches. The selected
+`final_shift` can be earlier than the last retry.
+
+An optional retry at a previously converged eigenvalue would make
+`A - σB` singular. The solver checks the retry against residual-checked
+eigenvalues, allowing for solver tolerance and rounding in the preceding
+shifted solve. All ranks skip a matching shift. The history records the
+shift with `converged=false`, a `NaN` eigenvalue and a reason in `errors`.
+A failure at the initial shift or an unexpected solver error propagates
+to all ranks.
 
 The extremal selectors `:LR`, `:SR`, `:LI`, and `:SI` use a single regular generalized
 solve with `STSHIFT` and a zero shift. This requires an invertible mass matrix. Results
@@ -109,7 +128,10 @@ modes of a descriptor pencil with a singular mass matrix.
 
 ## Finite-mode checks
 
-Each rank computes its part of `Aχ`, `Bχ`, and the residual `Aχ - λBχ`. The solver
+Each rank computes its part of `Aχ`, `Bχ`, and the residual `Aχ - λBχ`.
+The check scales by the largest of one and the absolute real and imaginary
+components of `λ`. This keeps the scale finite even when the complex
+magnitude overflows. The solver
 discards nonfinite eigenvalues, exact null-mass vectors, and eigenpairs whose residual
 is too large relative to their own operator images. Each mode is checked independently,
 so equations written in different units can have different mass norms. For eigenvalues

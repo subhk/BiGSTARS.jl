@@ -6,7 +6,7 @@
 # where the domain is periodic in y-direction.
 # The code is benchmarked against Chandrasekhar's theoretical results [chandra2013](@cite).
 #
-# Parameter: 
+# Parameter:
 #
 # * Ekman number $\text{E} = 10⁻⁴$
 # * Eigenvalue: critical modified Rayleigh number $\text{Ra}_c = 189.7$
@@ -14,20 +14,20 @@
 # In this module, we do a linear stability analysis of a 2D rotating Rayleigh-Bénard case where the domain
 # is periodic in the ``y``-direction, in the ``x``-direction is of infinite extent and vertically bounded.
 #
-# The background temperature profile $\overline{\theta}$ is given by 
+# The background temperature profile $\overline{\theta}$ is given by
 # ```math
 # \overline{\theta} = 1 - z.
 # ```
-# 
+#
 # ## Governing equations
-# The non-dimensional form of the equations governing the perturbation is given by 
+# The non-dimensional form of the equations governing the perturbation is given by
 # ```math
 # \begin{align}
 #     \frac{\text{E}}{\text{Pr}} \frac{\partial \mathbf{u}}{\partial t}
 #     + \hat{z} \times \mathbf{u} &=
 #     -\nabla p + \text{Ra}\, \theta \hat{z} + \text{E} \nabla^2 \mathbf{u},
 # \\
-#     \frac{\partial \theta}{\partial t} 
+#     \frac{\partial \theta}{\partial t}
 #     &= \mathbf{u} \cdot \hat{z} + \nabla^2 \theta,
 # \\
 #     \nabla \cdot \mathbf{u} &= 0,
@@ -35,8 +35,8 @@
 # ```
 # where $\text{E}=\nu/(fH^2)$ is the Ekman number and $\text{Ra} = g\alpha \Delta T/(f \kappa)$,
 # $\Delta T$ is the temperature difference between the bottom and the top walls) is the modified Rayleigh number.
-# Following [teed2010](@cite), by applying the operators $(\nabla \times \nabla \times)$ and $(\nabla \times)$ and 
-# taking the $z$-component of the equations and assuming wave-like perturbations, 
+# Following [teed2010](@cite), by applying the operators $(\nabla \times \nabla \times)$ and $(\nabla \times)$ and
+# taking the $z$-component of the equations and assuming wave-like perturbations,
 # we obtained the equations for vertical velocity $w$, vertical vorticity $\zeta$ and temperature $\theta$,
 # ```math
 # \begin{align}
@@ -63,13 +63,13 @@
 # \\
 #     \text{E} \mathcal{D}^2 \tilde{\zeta} + \partial_z \tilde{w} &= 0,
 # \\
-#     \mathcal{D}^2 \tilde{\theta} + \tilde{w} &= 0, 
+#     \mathcal{D}^2 \tilde{\theta} + \tilde{w} &= 0,
 # \end{align}
 # ```
-# where 
+# where
 # ```math
 # \begin{align}
-# \mathcal{D}^4  = (\mathcal{D}^2 )^2 = \big(\partial_y^2 + \partial_z^2 - k^2\big)^2, 
+# \mathcal{D}^4  = (\mathcal{D}^2 )^2 = \big(\partial_y^2 + \partial_z^2 - k^2\big)^2,
 # \,\,\,\, \text{and} \,\, \mathcal{D}_h^2 = (\partial_y^2 - k^2).
 # \end{align}
 # ```
@@ -77,27 +77,27 @@
 # ```math
 # \begin{align}
 #     -\mathcal{D}_h^2 \tilde{u} &= i k \partial_{z} \tilde{w} + \partial_y \tilde{\zeta},
-# \\   
+# \\
 #     -\mathcal{D}_h^2 \tilde{v} &= \partial_{yz} \tilde{w} -  i k \tilde{\zeta}.
 # \end{align}
 # ```
 #
 # ## Boundary conditions
-# We choose periodic boundary conditions in the ``y``-direction and free-slip, rigid lid, with zero buoyancy flux in the ``z`` direction, i.e., 
+# We choose periodic boundary conditions in the ``y``-direction and free-slip, rigid lid, with zero buoyancy flux in the ``z`` direction, i.e.,
 # ```math
 # \begin{align}
-#     \tilde{w} = \partial_{zz} \tilde{w} = 
-#     \partial_z \tilde{\zeta} = \tilde{\theta} = 0, 
+#     \tilde{w} = \partial_{zz} \tilde{w} =
+#     \partial_z \tilde{\zeta} = \tilde{\theta} = 0,
 #     \,\,\,\,\,\,\, \text{at} \,\,\, {z}=0, 1.
 # \end{align}
 # ```
 #
 # ## Generalized eigenvalue problem (GEVP)
-# The above sets of equations with the boundary conditions can be expressed as a 
+# The above sets of equations with the boundary conditions can be expressed as a
 # standard generalized eigenvalue problem,
 # ```math
 # \begin{align}
-#  AX = λBX, 
+#  AX = λBX,
 # \end{align}
 # ```
 # where $\lambda=\text{Ra}$ is the eigenvalue, and $X=[\tilde{w} \, \tilde{\zeta} \, \tilde{\theta}]^T$ is the eigenvector.
@@ -112,15 +112,15 @@
 # \,\,\,\,\,\,\,
 #     B &= \begin{bmatrix}
 #         0 & 0 & -\mathcal{D}_h^2 \\
-#         0 & 0 & 0 \\    
-#         0 & 0 & 0 
+#         0 & 0 & 0 \\
+#         0 & 0 & 0
 #     \end{bmatrix}.
 # \end{align}
 # ```
 #
 # ## Numerical Implementation
-# To implement the above GEVP in a numerical code, we need to actually code 
-# following sets of equations: 
+# To implement the above GEVP in a numerical code, we need to actually code
+# following sets of equations:
 #
 # ```math
 # \begin{align}
@@ -132,8 +132,8 @@
 # \,\,\,\,\,\,\,
 #     B &= \begin{bmatrix}
 #         0_n & 0_n & -{D}^{2D} \\
-#         0_n & 0_n & 0_n \\    
-#         0_n & 0_n & 0_n 
+#         0_n & 0_n & 0_n \\
+#         0_n & 0_n & 0_n
 #     \end{bmatrix}.
 # \end{align}
 # ```
@@ -153,23 +153,19 @@
 #    - 2 k^2 {I}_y \otimes {D}_z^{2D} + 2 {D}_y^2 \otimes {D}_z^{2D}
 # \end{align}
 # ```
-# where $\otimes$ is the Kronecker product. ${I}_y$ and ${I}_z$ are 
-# identity matrices of size $(N_y \times N_y)$ and $(N_z \times N_z)$ respectively, 
+# where $\otimes$ is the Kronecker product. ${I}_y$ and ${I}_z$ are
+# identity matrices of size $(N_y \times N_y)$ and $(N_z \times N_z)$ respectively,
 # and ${I}={I}_y \otimes {I}_z$. The superscripts $D$ and $N$ in the operator matrices
 # denote the type of boundary conditions applied ($D$ for Dirichlet or $N$ for Neumann).
 # $\mathcal{D}_y$, $\mathcal{D}_y^2$ and $\mathcal{D}_y^4$ are the first, second and fourth order
-# Fourier differentiation matrix of size of $(N_y \times N_y)$, respectively. 
+# Fourier differentiation matrix of size of $(N_y \times N_y)$, respectively.
 # $\mathcal{D}_z$, $\mathcal{D}_z^2$ and $\mathcal{D}_z^4$ are the first, second and fourth order
 # Chebyshev differentiation matrix of size of $(N_z \times N_z)$, respectively.
 #
 #
 # ## Implementation using the BiGSTARS equation DSL
-# The DSL allows writing the governing equations directly. For the rRBC problem,
-# the eigenvalue is the Rayleigh number Ra (not a growth rate), and the system
-# is stationary at the marginal state (sigma = 0 → Ra is the eigenvalue).
-#
-# Note: In this formulation, Ra appears as the eigenvalue coupling the w-equation
-# to the theta-equation. The DSL handles this naturally as a 3-variable GEVP.
+# At stationary marginal stability the growth rate vanishes. The Rayleigh
+# number Ra is the eigenvalue and couples the w equation to theta.
 #
 # ## Load required packages
 using BiGSTARS
@@ -186,7 +182,6 @@ domain = Domain(
 )
 
 # ## 2. Problem — 3-variable system (w, zeta, theta)
-# The eigenvalue here is Ra (Rayleigh number), not a growth rate.
 prob = EVP(domain, variables=[:w, :zeta, :theta], eigenvalue=:Ra)
 
 # ## 3. Parameters
@@ -203,23 +198,10 @@ prob[:E] = 1e-4   # Ekman number
 @substitution D4(A) = D2(D2(A))
 
 # ## 5. Governing equations
-# w-equation: E * D4(w) - dz(zeta) = -Ra * Dh2(theta)
-# Rearranged: Ra * Dh2(theta) = -E * D4(w) + dz(zeta)
-# In EVP form: Ra * (-Dh2(theta)) = E * D4(w) - dz(zeta)
+# Only the vertical momentum equation contains the eigenvalue.
 @equation Ra * Dh2(theta) = -E * D4(w) + dz(zeta)
 
-# zeta-equation: dz(w) + E * D2(zeta) = 0  (no eigenvalue, goes to A)
-# We write: Ra * 0*zeta == dz(w) + E*D2(zeta) but Ra must appear on LHS.
-# For equations without the eigenvalue, we use a zero-mass trick:
-# Actually, let's reformulate. The standard GEVP form has Ra only in the
-# w-equation coupling to theta. The other equations have zero on the B matrix.
-# In the DSL, every equation must have the eigenvalue on the LHS.
-# We handle this by writing sigma*0*var == ... which gives B=0 for that row.
-# But our DSL requires sigma on LHS. Let's use a small reformulation:
-
-# Constraint equations: zeta and theta equations don't involve Ra.
-# When the eigenvalue is absent from the LHS, the DSL treats these as
-# algebraic constraints — the B matrix rows remain zero for these equations.
+# The vorticity and temperature constraints have zero rows in the mass matrix.
 @equation 0 = dz(w) + E * D2(zeta)
 @equation 0 = w + D2(theta)
 
@@ -240,32 +222,21 @@ prob[:E] = 1e-4   # Ekman number
 
 # ## 7. Solve
 
+# At marginal stability the critical value is the smallest positive real
+# Rayleigh number. Allow small imaginary parts from numerical roundoff.
+include("rRBC_check.jl")
+
 function solve_rRBC(k_val::Float64)
-    
     cache = discretize(prob)
-
-    ## For rRBC, the critical Ra is the smallest positive eigenvalue.
-    ## nev=10 finds several eigenvalues so we can filter for the physical one.
     results = solve(cache, [k_val]; sigma_0=10.0, nev=10, which=:LM)
-
     ## Only rank 0 has populated results.
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return true
-    λ, Χ = results[1].eigenvalues, results[1].eigenvectors
-
-    ## Filter for positive real eigenvalues (Ra must be real and positive)
-    λ, Χ = remove_evals(λ, Χ, 10.0, 1.0e15, "R")
-    λ_sorted, _ = sort_evals(λ, Χ, :R; rev=false)
-    print_evals(complex.(λ_sorted))
-
-    Ra_numerical = real(λ_sorted[1])
+    (; physical, Ra_numerical, Ra_theory, relative_error) = check_rRBC(only(results), k_val)
+    print_evals(physical)
     @printf "Numerical critical Ra: %1.4e\n" Ra_numerical
-
-    ## Theoretical results from Chandrasekhar (1961)
-    Ra_theory = 189.7
-    @printf "Analytical solution of critical Ra: %1.4e\n" Ra_theory
-    @printf "Relative error: %1.4e\n" abs(Ra_numerical - Ra_theory) / Ra_theory
-
-    return abs(Ra_numerical - Ra_theory) / Ra_theory < 1e-2
+    @printf "Critical Ra from Chandrasekhar (1961): %1.4e\n" Ra_theory
+    @printf "Relative error: %1.4e\n" relative_error
+    return true
 end
 
 # ## Result

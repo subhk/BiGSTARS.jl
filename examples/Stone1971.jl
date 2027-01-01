@@ -255,8 +255,7 @@ domain = Domain(
 )
 
 # ## 2. Problem — 3-variable system (w, zeta, b)
-# The cross-front velocity v and along-front velocity u are derived from w and zeta
-# via the inverse horizontal Laplacian. The DSL handles this automatically.
+# The cross-front velocity v is an auxiliary unknown coupled to w and zeta.
 prob = EVP(domain, variables=[:w, :zeta, :b], eigenvalue=:sigma)
 
 # ## 3. Parameters and background state
@@ -278,12 +277,7 @@ prob[:eps2inv] = 1.0 / eps^2     # 1/ε²
 @substitution D4(A)  = D2(D2(A))
 
 # ## 5. Derived variables
-# v and u are the cross-front and along-front velocity components,
-# defined implicitly by:
-#   (dx² + dy²)(v) = -dy(dz(w)) + dx(zeta)
-#   (dx² + dy²)(u) = -dx(dz(w)) - dy(zeta)
-# The DSL computes the inverse operator and substitutes v, u automatically.
-# v = cross-front velocity, defined by: Dh2(v) = -dy(dz(w)) + dx(zeta)
+# The default discretization keeps the equation for v in the sparse pencil.
 
 @derive v dx(dx(v)) + dy(dy(v)) = -dy(dz(w)) + dx(zeta)
 
@@ -318,26 +312,31 @@ prob[:eps2inv] = 1.0 / eps^2     # 1/ε²
 # ## 8. Solve
 function solve_Stone1971(k_val::Float64)
     cache = discretize(prob)
-    results = solve(cache, [k_val]; sigma_0=0.02)
+    ## Target the y-uniform branch using its leading long-wave growth.
+    target = k_val / (2sqrt(3.0))
+    result = only(solve(cache, [k_val]; sigma_0=target, n_tries=0))
 
     ## Only rank 0 has populated results.
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return true
 
-    if results[1].converged
-        lambda = results[1].eigenvalues[1]
-        @printf "Numerical growth rate at k=%.1f: %1.4e%+1.4eim\n" k_val real(lambda) imag(lambda)
-
-        Ri_val = Ri
-        eps_val = eps
-        cnst = 1.0 + Ri_val + 5.0 * eps_val^2 * k_val^2 / 42.0
-        lambda_theory = 1.0 / (2.0 * sqrt(3.0)) * (k_val - 2.0 / 15.0 * k_val^3 * cnst)
-        @printf "Analytical solution of Stone (1971): %f\n" lambda_theory
-
-        return abs(real(lambda) - lambda_theory) < 1e-3
-    else
-        @warn "Solver did not converge at k = $k_val"
-        return false
+    result.converged || error("No converged Stone mode at k=$k_val")
+    ## SLEPc can return extra eigenpairs. Take the nearest y-uniform
+    ## mode, checking all four coefficient blocks of each candidate.
+    nz, ny = domain.coords[:z].N, domain.coords[:y].N
+    mode = findfirst(eachindex(result.eigenvalues)) do j
+        fields = reshape(view(result.eigenvectors, :, j), nz, ny, :)
+        sum(abs2, view(fields, :, 1, :)) >= (1 - 1e-6) * sum(abs2, fields)
     end
+    isnothing(mode) && error("No y-uniform Stone mode at k=$k_val")
+    lambda = result.eigenvalues[mode]
+    @printf "Numerical growth rate at k=%.1f: %1.4e%+1.4eim\n" k_val real(lambda) imag(lambda)
+
+    cnst = 1.0 + Ri + 5.0 * eps^2 * k_val^2 / 42.0
+    lambda_theory = target * (1 - 2.0 / 15.0 * k_val^2 * cnst)
+    @printf "Analytical solution of Stone (1971): %f\n" lambda_theory
+    isapprox(real(lambda), lambda_theory; atol=1e-3) ||
+        error("Stone growth rate disagrees at k=$k_val")
+    return true
 end
 
 # ## Result

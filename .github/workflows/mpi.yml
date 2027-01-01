@@ -4,16 +4,18 @@ on:
     branches: [main]
     paths:
       - 'ext/**'
-      - 'src/mpi_prep.jl'
-      - 'src/results.jl'
+      - 'src/**'
+      - 'examples/**'
+      - 'docs/src/index.md'
       - 'test/mpi/**'
       - 'Project.toml'
       - '.github/workflows/mpi.yml'
   pull_request:
     paths:
       - 'ext/**'
-      - 'src/mpi_prep.jl'
-      - 'src/results.jl'
+      - 'src/**'
+      - 'examples/**'
+      - 'docs/src/index.md'
       - 'test/mpi/**'
       - 'Project.toml'
       - '.github/workflows/mpi.yml'
@@ -105,6 +107,18 @@ jobs:
       - name: Precompile the MPI test environment
         run: julia --project=test/mpi -e 'using Pkg; Pkg.precompile()'
 
+      - name: Check examples environment against the local checkout
+        run: |
+          julia --project=examples -e '
+            using Pkg
+            Pkg.resolve()
+            Pkg.instantiate()
+            using BiGSTARS, MPI
+            import PetscWrap, SlepcWrap
+            @assert realpath(pkgdir(BiGSTARS)) == realpath(pwd())
+            @assert Base.get_extension(BiGSTARS, :BiGSTARSMPIExt) !== nothing
+          '
+
       - name: Run integration test (n=1)
         run: mpiexec -n 1 julia --project=test/mpi test/mpi/test_slepc.jl
 
@@ -123,8 +137,57 @@ jobs:
       - name: Run reuse_factorization test (n=4, groups)
         run: mpiexec --oversubscribe -n 4 julia --project=test/mpi test/mpi/test_slepc_reuse.jl
 
+      - name: Check adaptive targets and recovery from an expected worker factorization failure
+        timeout-minutes: 5
+        run: |
+          mpiexec --oversubscribe -n 2 julia --project=test/mpi test/mpi/test_slepc_retries.jl
+          mpiexec --oversubscribe -n 4 julia --project=test/mpi test/mpi/test_slepc_retries.jl --reuse
+
+      - name: Check scale-independent retry selection
+        timeout-minutes: 5
+        run: |
+          mpiexec --oversubscribe -n 2 julia --project=test/mpi test/mpi/test_slepc_scaling.jl
+          mpiexec --oversubscribe -n 4 julia --project=test/mpi test/mpi/test_slepc_scaling.jl --reuse
+
       - name: Check extremal eigenvalue selectors
         run: |
           for selector in LR SR LI SI; do
             mpiexec -n 2 julia --project=test/mpi test/mpi/test_slepc_extrema.jl "$selector"
           done
+
+      # MPI.jl 0.19's original exit hook can crash after a successful solve
+      # on newer Julia releases. Check both the numerical result and exit code.
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+
+      - name: Check rotating convection validation errors outside MPI
+        run: julia --startup-file=no test/test_rrbc.jl
+
+      - name: Check the Quick Start, Eady, Stone and rotating convection in a fresh project
+        env:
+          JULIA_PKG_PRECOMPILE_AUTO: "0"
+          JULIA_MPI_BINARY: system
+          JULIA_MPICC: mpicc
+          JULIA_MPIEXEC: mpiexec
+        run: |
+          project="$(mktemp -d)"
+          cp examples/Project.toml "$project/"
+          julia --project="$project" -e '
+            using Pkg
+            Pkg.develop(path=".")
+            Pkg.instantiate()
+            Pkg.build("MPI")
+            Pkg.precompile()
+          '
+          mpiexec --oversubscribe -n 2 julia --project="$project" test/mpi/test_quickstart.jl
+          mpiexec --oversubscribe -n 2 julia --project="$project" -e '
+            include("examples/eady_mpi.jl")
+            if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+                @assert only(results).converged
+                @assert isapprox(maximum(real, only(results).eigenvalues), 0.251068; atol=1e-5)
+            end
+          '
+          mpiexec --oversubscribe -n 2 julia --project="$project" examples/Eady.jl
+          mpiexec --oversubscribe -n 2 julia --project="$project" examples/Stone1971.jl
+          mpiexec --oversubscribe -n 2 julia --project="$project" examples/rRBC.jl

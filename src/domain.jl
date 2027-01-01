@@ -9,6 +9,13 @@
 """Marker type for a Fourier-transformed (wavenumber) direction."""
 struct FourierTransformed end
 
+function _interval(lower, upper, reference_length=2.0)
+    a, b = Float64(lower), Float64(upper)
+    a < b && isfinite(b-a) && isfinite(reference_length/(b-a)) ||
+        throw(ArgumentError("Expected finite, increasing bounds with a representable length and scale, got [$a, $b]"))
+    return a, b
+end
+
 """Specification for a resolved Fourier direction."""
 struct FourierBasisSpec
     N::Int
@@ -17,8 +24,11 @@ struct FourierBasisSpec
     upper::Float64
     function FourierBasisSpec(N::Integer, L::Real, lower::Real, upper::Real)
         N >= 1 || throw(ArgumentError("Fourier requires N ≥ 1, got N=$N"))
-        L > 0 || throw(ArgumentError("Fourier requires a positive domain length, got L=$L"))
-        new(Int(N), Float64(L), Float64(lower), Float64(upper))
+        a, b = _interval(lower, upper, 2π)
+        period = Float64(L)
+        isfinite(period) && period > 0 && isfinite(2π/period) ||
+            throw(ArgumentError("Fourier requires a finite positive domain length, got L=$L"))
+        new(Int(N), period, a, b)
     end
 end
 
@@ -29,8 +39,8 @@ struct ChebyshevBasisSpec
     upper::Float64
     function ChebyshevBasisSpec(N::Integer, lower::Real, upper::Real)
         N >= 2 || throw(ArgumentError("Chebyshev requires N ≥ 2, got N=$N"))
-        lower < upper || throw(ArgumentError("Chebyshev requires lower < upper, got [$lower, $upper]"))
-        new(Int(N), Float64(lower), Float64(upper))
+        a, b = _interval(lower, upper)
+        new(Int(N), a, b)
     end
 end
 
@@ -40,9 +50,9 @@ end
 #   Chebyshev(N=30, [0, 1])       positional domain
 #   Chebyshev(N=30, lower=0, upper=1)  keyword (backward compat)
 
-Fourier(; N::Int, L::Float64) = FourierBasisSpec(N, L, 0.0, L)
-Fourier(N::Int, domain::AbstractVector) = FourierBasisSpec(N, domain[2] - domain[1], Float64(domain[1]), Float64(domain[2]))
-Chebyshev(; N::Int, lower::Float64, upper::Float64) = ChebyshevBasisSpec(N, lower, upper)
+Fourier(; N::Int, L::Real) = FourierBasisSpec(N, L, 0.0, L)
+Fourier(N::Int, domain::AbstractVector) = FourierBasisSpec(N, Float64(domain[2]) - Float64(domain[1]), domain[1], domain[2])
+Chebyshev(; N::Int, lower::Real, upper::Real) = ChebyshevBasisSpec(N, lower, upper)
 Chebyshev(N::Int, domain::AbstractVector) = ChebyshevBasisSpec(N, Float64(domain[1]), Float64(domain[2]))
 
 const CoordSpec = Union{FourierTransformed, FourierBasisSpec, ChebyshevBasisSpec}

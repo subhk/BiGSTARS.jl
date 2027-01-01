@@ -168,17 +168,15 @@ Chebyshev differentiation matrix of size of $(N_z \times N_z)$, respectively.
 
 
 ## Implementation using the BiGSTARS equation DSL
-The DSL allows writing the governing equations directly. For the rRBC problem,
-the eigenvalue is the Rayleigh number Ra (not a growth rate), and the system
-is stationary at the marginal state (sigma = 0 → Ra is the eigenvalue).
-
-Note: In this formulation, Ra appears as the eigenvalue coupling the w-equation
-to the theta-equation. The DSL handles this naturally as a 3-variable GEVP.
+At stationary marginal stability the growth rate vanishes. The Rayleigh
+number Ra is the eigenvalue and couples the w equation to theta.
 
 ## Load required packages
 
 ````julia
 using BiGSTARS
+using MPI
+import PetscWrap, SlepcWrap   # import: PetscWrap exports `solve`, which would shadow BiGSTARS.solve
 using Printf
 using LinearAlgebra
 ````
@@ -193,37 +191,16 @@ domain = Domain(
 )
 ````
 
-````
-Domain(x=FourierTransformed(), y=Fourier(N=180, [0.0,6.283185307179586]), z=Chebyshev(N=20, [0.0,1.0]))
-````
-
 ## 2. Problem — 3-variable system (w, zeta, theta)
-The eigenvalue here is Ra (Rayleigh number), not a growth rate.
 
 ````julia
 prob = EVP(domain, variables=[:w, :zeta, :theta], eigenvalue=:Ra)
-````
-
-````
-EVP Problem
-  Domain: Domain(x=FourierTransformed(), y=Fourier(N=180, [0.0,6.283185307179586]), z=Chebyshev(N=20, [0.0,1.0]))
-  Variables: [:w, :zeta, :theta]
-  Eigenvalue: Ra
-  Parameters: 
-  Equations: 0
-  BCs: 0 (0 dynamic)
-  Substitutions: 
-
 ````
 
 ## 3. Parameters
 
 ````julia
 prob[:E] = 1e-4   # Ekman number
-````
-
-````
-0.0001
 ````
 
 ## 4. Substitutions
@@ -233,18 +210,10 @@ Full Laplacian: D² = dx² + dy² + dz²
 @substitution D2(A) = dx(dx(A)) + dy(dy(A)) + dz(dz(A))
 ````
 
-````
-BiGSTARS.Substitution(:D2, [:A], ((dx(dx(A)) + dy(dy(A))) + dz(dz(A))))
-````
-
 Horizontal Laplacian: Dh² = dx² + dy²
 
 ````julia
 @substitution Dh2(A) = dx(dx(A)) + dy(dy(A))
-````
-
-````
-BiGSTARS.Substitution(:Dh2, [:A], (dx(dx(A)) + dy(dy(A))))
 ````
 
 Biharmonic: D⁴ = (D²)²
@@ -253,47 +222,18 @@ Biharmonic: D⁴ = (D²)²
 @substitution D4(A) = D2(D2(A))
 ````
 
-````
-BiGSTARS.Substitution(:D4, [:A], D2(D2(A)))
-````
-
 ## 5. Governing equations
-w-equation: E * D4(w) - dz(zeta) = -Ra * Dh2(theta)
-Rearranged: Ra * Dh2(theta) = -E * D4(w) + dz(zeta)
-In EVP form: Ra * (-Dh2(theta)) = E * D4(w) - dz(zeta)
+Only the vertical momentum equation contains the eigenvalue.
 
 ````julia
 @equation Ra * Dh2(theta) = -E * D4(w) + dz(zeta)
 ````
 
-````
-1-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation((Ra * Dh2(theta)), ((-(E) * D4(w)) + dz(zeta)))
-````
-
-zeta-equation: dz(w) + E * D2(zeta) = 0  (no eigenvalue, goes to A)
-We write: Ra * 0*zeta == dz(w) + E*D2(zeta) but Ra must appear on LHS.
-For equations without the eigenvalue, we use a zero-mass trick:
-Actually, let's reformulate. The standard GEVP form has Ra only in the
-w-equation coupling to theta. The other equations have zero on the B matrix.
-In the DSL, every equation must have the eigenvalue on the LHS.
-We handle this by writing sigma*0*var == ... which gives B=0 for that row.
-But our DSL requires sigma on LHS. Let's use a small reformulation:
-
-Constraint equations: zeta and theta equations don't involve Ra.
-When the eigenvalue is absent from the LHS, the DSL treats these as
-algebraic constraints — the B matrix rows remain zero for these equations.
+The vorticity and temperature constraints have zero rows in the mass matrix.
 
 ````julia
 @equation 0 = dz(w) + E * D2(zeta)
 @equation 0 = w + D2(theta)
-````
-
-````
-3-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation((Ra * Dh2(theta)), ((-(E) * D4(w)) + dz(zeta)))
- BiGSTARS.Equation(0, (dz(w) + (E * D2(zeta))))
- BiGSTARS.Equation(0, (w + D2(theta)))
 ````
 
 ## 6. Boundary conditions
@@ -306,29 +246,11 @@ w: rigid lid (Dirichlet) + free-slip (d²w/dz²=0)
 @bc right(dz(dz(w))) = 0
 ````
 
-````
-4-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
-````
-
 zeta: free-slip (Neumann dz(zeta)=0)
 
 ````julia
 @bc left(dz(zeta)) = 0
 @bc right(dz(zeta)) = 0
-````
-
-````
-6-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(zeta), 0.0, false)
 ````
 
 theta: fixed temperature (Dirichlet)
@@ -338,61 +260,44 @@ theta: fixed temperature (Dirichlet)
 @bc right(theta) = 0
 ````
 
-````
-8-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, theta, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, theta, 0.0, false)
-````
-
 ## 7. Solve
 
+At marginal stability the critical value is the smallest positive real
+Rayleigh number. Allow small imaginary parts from numerical roundoff.
+
 ````julia
-function solve_rRBC(k_val::Float64)
-
-    cache = discretize(prob)
-
-    # For rRBC, the critical Ra is the smallest positive eigenvalue.
-    # nev=10 finds several eigenvalues so we can filter for the physical one.
-    A, B = assemble(cache, k_val)
-    solver = EigenSolver(A, B; σ₀=10.0, method=:Arnoldi, nev=10, which=:LM, sortby=:R)
-    solve!(solver)
-    λ, Χ = get_results(solver)
-
-    # Filter for positive real eigenvalues (Ra must be real and positive)
-    λ, Χ = remove_evals(λ, Χ, 10.0, 1.0e15, "R")
-    λ_sorted, _ = sort_evals(λ, Χ, :R; rev=false)
-    print_evals(complex.(λ_sorted))
-
-    Ra_numerical = real(λ_sorted[1])
-    @printf "Numerical critical Ra: %1.4e\n" Ra_numerical
-
-    # Theoretical results from Chandrasekhar (1961)
-    Ra_theory = 189.7
-    @printf "Analytical solution of critical Ra: %1.4e\n" Ra_theory
-    @printf "Relative error: %1.4e\n" abs(Ra_numerical - Ra_theory) / Ra_theory
-
-    return abs(Ra_numerical - Ra_theory) / Ra_theory < 1e-2
+function check_rRBC(result, k_val, Ra_theory = 189.7)
+    result.converged || error("No converged rotating convection mode at k=$k_val")
+    physical = filter(result.eigenvalues) do λ
+        isfinite(λ) && real(λ) > 0 && abs(imag(λ)) <= 1e-8 * real(λ)
+    end
+    isempty(physical) && error("No positive real Rayleigh number at k=$k_val")
+    sort!(physical; by=real)
+    Ra_numerical = real(first(physical))
+    relative_error = abs(Ra_numerical - Ra_theory) / Ra_theory
+    relative_error < 1e-2 ||
+        error("Critical Rayleigh number disagrees at k=$k_val (got $Ra_numerical, expected $Ra_theory)")
+    return (; physical, Ra_numerical, Ra_theory, relative_error)
 end
-````
 
-````
-solve_rRBC (generic function with 1 method)
+function solve_rRBC(k_val::Float64)
+    cache = discretize(prob)
+    results = solve(cache, [k_val]; sigma_0=10.0, nev=10, which=:LM)
+    # Only rank 0 has populated results.
+    MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return true
+    (; physical, Ra_numerical, Ra_theory, relative_error) = check_rRBC(only(results), k_val)
+    print_evals(physical)
+    @printf "Numerical critical Ra: %1.4e\n" Ra_numerical
+    @printf "Critical Ra from Chandrasekhar (1961): %1.4e\n" Ra_theory
+    @printf "Relative error: %1.4e\n" relative_error
+    return true
+end
 ````
 
 ## Result
 
 ````julia
-solve_rRBC(1e-6)  ## k≈0 (exact k=0 is singular in coefficient space for the m=0 Fourier mode)
-````
-
-````
-true
+solve_rRBC(1e-6)  # Critical Ra at k≈0 (exact k=0 is structurally singular in coefficient space)
 ````
 
 ---

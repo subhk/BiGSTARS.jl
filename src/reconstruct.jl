@@ -7,20 +7,16 @@
 # ──────────────────────────────────────────────────────────────────────────────
 
 """
-    @compute v = -dy(dz(w)) + dx(zeta)
+    @compute velocity = v
 
 Evaluate a DSL expression on the solved eigenvector fields and assign the result.
-Requires `cache`, `eigvec`, and `k` to be in scope (set via `@compute_setup`).
+Call `@compute_setup` in the current task with a converged eigenvector.
+For example, on rank zero in the Stone problem,
 
 ```julia
-cache = discretize(prob)
-results = solve(cache, [0.1]; sigma_0=0.02)
-
-@compute_setup cache results[1].eigenvectors[:, 1] 0.1
-
-@compute v = -dy(dz(w)) + dx(zeta)
-@compute u = -dx(dz(w)) - dy(zeta)
-@compute vort = dx(dx(psi)) + dy(dy(psi))
+@compute_setup cache eigvec 0.1
+@compute velocity = v
+@compute divergence = dy(v) + dz(w)
 @compute flux = U * dy(b) - E * D2(zeta)
 ```
 """
@@ -40,19 +36,51 @@ macro compute(expr)
 
     return quote
         context = _compute_context()
-        $(esc(result_sym)) = _evaluate_expr($expr_ast, context.prob,
-            context.cache, context.eigvec, context.k)
+        workspace = EVP(context.prob)
+        expanded = _compute_expression($expr_ast, workspace, context.cache.N_per_var, context.k)
+        $(esc(result_sym)) = _checked_field(_evaluate_expr(expanded, workspace,
+            context.cache, context.eigvec, context.k))
     end
 end
+
+function _compute_expression(expr, prob, n, k)
+    expanded = _expand_expression(expr, prob)
+    _has_array_parameter(expanded, prob) || return expanded
+    # Match assembly for linear terms. Keep products of two computed
+    # fields grouped so a chain of sums does not expand exponentially.
+    can_split(a,b) = _is_coefficient(a, prob, n; operators=true) ||
+                     _is_coefficient(b, prob, n; operators=true)
+    distributed = distribute_products(expanded, can_split)
+    if distributed isa BinaryOpNode && distributed.op in (:+, :-) &&
+            all(t -> _field_occurrences(t) == 1, separate_additive_terms(distributed))
+        # Combine linear profiles before applying the cutoff, exactly as in
+        # assembly. Terms with different powers of k are projected separately.
+        terms = _expanded_linear_terms(distributed, prob)
+        if isempty(terms)
+            field = VarNode(first(collect_var_names(distributed)))
+            return BinaryOpNode(:*, ConstNode(0.0), field)
+        end
+        return mapreduce((a, b) -> BinaryOpNode(:+, a, b), terms) do t
+            isempty(t.k_powers) && return t.expr
+            return BinaryOpNode(:*, ConstNode(_k_coeff(t.k_powers, k)), t.expr)
+        end
+    end
+    return _normalize_products(distributed, prob, n, k)
+end
+
+_field_occurrences(e::ExprNode) = Int(e isa VarNode)
+_field_occurrences(e::Union{UnaryOpNode,DerivNode}) = _field_occurrences(e.expr)
+_field_occurrences(e::BinaryOpNode) = _field_occurrences(e.left) + _field_occurrences(e.right)
 
 """
     @compute_setup cache eigvec k
 
-Set up the context for `@compute`. Call once after solving.
+Set up the task-local context for `@compute`. Use a full eigenvector
+of length `cache.N_total` and the wavenumber used in its solve.
 
 ```julia
-@compute_setup cache results[1].eigenvectors[:, 1] 0.1
-@compute v = -dy(dz(w)) + dx(zeta)
+@compute_setup cache eigvec 0.1
+@compute velocity = v
 ```
 """
 macro compute_setup(cache, eigvec, k)
@@ -61,12 +89,22 @@ end
 
 const _compute_context_key = gensym(:bigstars_compute)
 
-function _set_compute_context!(cache::DiscretizationCache, eigvec::AbstractVector, k::Real)
+function _check_eigenvector(cache, eigvec)
+    Base.require_one_based_indexing(eigvec)
     length(eigvec) == cache.N_total || throw(DimensionMismatch("Eigenvector length must match the cache size"))
+end
+
+function _checked_field(values)
+    all(isfinite, values) || throw(ArgumentError("Nonfinite computed field"))
+    return values
+end
+
+function _set_compute_context!(cache::DiscretizationCache, eigvec::AbstractVector, k::Real)
+    _check_eigenvector(cache, eigvec)
     # Manually constructed caches predate problem metadata. Capture their
     # active problem at setup, as callers did before discretize stored it.
     prob = isnothing(cache.source_problem) ? _get_active_prob() : cache.source_problem
-    task_local_storage(_compute_context_key, (; cache, eigvec, k=Float64(k), prob))
+    task_local_storage(_compute_context_key, (; cache, eigvec, k=_wavenumber(k), prob))
     return nothing
 end
 
@@ -76,19 +114,130 @@ function _compute_context()
     return context
 end
 
-# Memoized T→T Chebyshev derivative operators, keyed by (N_z, scale). S₀ is
-# bidiagonal upper-triangular but its inverse is dense, so building
-# D_T = S₀⁻¹·D₀ costs an O(N_z³) dense solve. The operator depends only on
-# (N_z, scale), so cache it instead of rebuilding on every derivative evaluation.
-const _cheb_DT_cache = Dict{Tuple{Int,Float64}, SparseMatrixCSC{ComplexF64,Int}}()
-
-function _cheb_derivative_operator(N_z::Int, scale::Float64)
-    return get!(_cheb_DT_cache, (N_z, scale)) do
-        D_0   = ComplexF64(scale) .* differentiation_operator(0, N_z)
-        S_0   = ComplexF64.(conversion_operator(0, N_z))
-        S_inv = sparse(Matrix(S_0) \ Matrix(ComplexF64(1.0) * I, N_z, N_z))
-        S_inv * D_0  # T→T derivative
+# The expression walker owns its coefficient vectors. Apply derivatives
+# directly to those copies without forming full-grid Kronecker products.
+function _differentiate_coefficients!(v, domain, coord, k)
+    spec = domain.coords[coord]
+    if spec isa FourierTransformed
+        v .*= im * k
+    elseif spec isa FourierBasisSpec
+        factors = _fourier_diagonal(spec.N, spec.L, 1)
+        if coord == last(domain.resolved_dims) && isnothing(_find_chebyshev_dim(domain))
+            reshape(v, spec.N, :) .*= factors
+        else
+            reshape(v, :, spec.N) .*= transpose(factors)
+        end
+    else
+        # T coefficients of the derivative satisfy b[j-1] = b[j+1] + 2j*a[j]
+        # in zero-based indexing, with the constant term halved at the end.
+        nz = spec.N
+        scale = 2.0 / (spec.upper - spec.lower)
+        for offset in 0:nz:length(v)-1
+            b, next = zero(ComplexF64), zero(ComplexF64)
+            for j in nz-1:-1:1
+                # Halve the constant term before summing. Doubling a
+                # finite T₁ coefficient first can overflow.
+                prev = j == 1 ? next / 2 + scale * v[offset+2] :
+                       next + (2j * scale) * v[offset+j+1]
+                v[offset+j+1] = b
+                b, next = prev, b
+            end
+            v[offset+1] = b
+        end
     end
+    return v
+end
+
+# These vectors belong to the expression walker. Scale in place by exact
+# powers of two if FFTW's unnormalized intermediate sums could overflow.
+function _rescale_fourier!(v, power)
+    for i in eachindex(v)
+        v[i] = complex(ldexp(real(v[i]), power), ldexp(imag(v[i]), power))
+    end
+    return v
+end
+
+function _computed_product(left, right, domain)
+    z = _find_chebyshev_dim(domain)
+    if isnothing(z)
+        n = length(left)
+        shape = _periodic_shape(domain, n)
+        a, b = maximum(_component_max, left), maximum(_component_max, right)
+        isfinite(a) && isfinite(b) || throw(ArgumentError("Nonfinite Fourier factor"))
+        power = 0
+        if max(a, b) > sqrt(floatmax(Float64)) / (4n * sqrt(n))
+            pa, pb = last(frexp(a)), last(frexp(b))
+            _rescale_fourier!(left, -pa)
+            _rescale_fourier!(right, -pb)
+            power = pa + pb
+        end
+        # Convolution of Fourier coefficients in each periodic dimension.
+        product = fft!(reshape(left, shape))
+        product .*= fft!(reshape(right, shape))
+        result = vec(ifft!(product))
+        return iszero(power) ? result : _rescale_fourier!(result, power)
+    end
+    nz = get_N(domain, z)
+    ny = length(left) ÷ nz
+    return _mixed_product(left, right, nz, ny)
+end
+
+# Stream one column of a Chebyshev multiplication operator at a time.
+# Apply it to every Fourier mode before reusing its storage for the next
+# column. The entry cutoff follows summation, just as in multiplication_operator.
+function _mixed_product(left, right, nz, ny)
+    tol = _field_cutoff(left, 1e-14)
+    terms = Tuple{Int,ComplexF64}[]
+    rows = Vector{Int}(undef, nz)
+    column = _ColumnBuilder(zeros(Int, nz), rows, Vector{ComplexF64}(undef, nz), 1)
+    input = reshape(right, nz, ny)
+    result = zeros(ComplexF64, nz, ny)
+    # A vertical profile has just the zero Fourier shift.
+    for (shift, mode) in enumerate(eachcol(reshape(left, nz, :)))
+        _chebyshev_terms!(terms, mode, tol)
+        isempty(terms) && continue
+        fill!(column.seen, 0)
+        for j in 1:nz
+            column.next = 1
+            _chebyshev_column!(column, terms, j, nz)
+            # Compact surviving indices in place before the circular convolution.
+            count = 0
+            for i in 1:column.next-1
+                row = rows[i]
+                abs(column.sums[row]) > tol || continue
+                count += 1
+                rows[count] = row
+            end
+            count == 0 && continue
+            @inbounds for y in 1:ny
+                out = y + shift - 1
+                out > ny && (out -= ny)
+                v = input[j, y]
+                for i in 1:count
+                    row = rows[i]
+                    result[row, out] = muladd(column.sums[row], v, result[row, out])
+                end
+            end
+        end
+    end
+    return vec(result)
+end
+
+function _apply_computed_factor(factor::ParamNode, v, prob, ctx)
+    n = length(v)
+    domain = prob.domain
+    field = prob.parameters[factor.name]
+    _is_operator(field, n) && return field * v
+    z = _find_chebyshev_dim(domain)
+    if isnothing(z)
+        coeffs = _periodic_coefficients(field, domain, _ctx_coeff_tol(ctx))
+        return _computed_product(vec(coeffs), v, domain)
+    end
+    nz = get_N(domain, z)
+    ny = n ÷ nz
+    coeffs = length(field) == nz ? chebyshev_coefficients(vec(field)) :
+             _mixed_field_coefficients(vec(field), nz, ny, _ctx_coeff_tol(ctx))
+    return _mixed_product(coeffs, v, nz, ny)
 end
 
 """
@@ -96,7 +245,8 @@ Evaluate an expression tree on eigenvector data.
 Walks the tree, applying operators to the coefficient vectors extracted from eigvec.
 """
 function _evaluate_expr(expr::ExprNode, prob::EVP, cache::DiscretizationCache,
-                        eigvec::AbstractVector, k::Float64)
+                        eigvec::AbstractVector, k::Float64,
+                        ctx=DiscretizationContext(cache.reconstruct_memo.coeff_tol))
     N_per_var = cache.N_per_var
     domain = cache.domain
 
@@ -105,7 +255,7 @@ function _evaluate_expr(expr::ExprNode, prob::EVP, cache::DiscretizationCache,
         if expr.name in prob.variables
             var_idx = findfirst(==(expr.name), prob.variables)
             start = (var_idx - 1) * N_per_var + 1
-            return ComplexF64.(@view eigvec[start:start+N_per_var-1])
+            return Vector{ComplexF64}(view(eigvec, start:start+N_per_var-1))
         elseif haskey(prob.derived_vars, expr.name)
             # Derived variable: reconstruct via inverse operator
             return reconstruct(cache, prob, eigvec, k, expr.name)
@@ -129,124 +279,66 @@ function _evaluate_expr(expr::ExprNode, prob::EVP, cache::DiscretizationCache,
         error("Constant $(expr.value) cannot produce a field alone.")
 
     elseif expr isa DerivNode
-        coord = expr.coord
-        spec = domain.coords[coord]
-        inner_vec = _evaluate_expr(expr.expr, prob, cache, eigvec, k)
-
-        if spec isa FourierTransformed
-            # dx → im*k
-            return im * k * inner_vec
-        elseif spec isa FourierBasisSpec
-            # Fourier derivative: diagonal operator
-            D_1d = fourier_diff_operator(spec.N, spec.L, 1)
-            D_full = _lift_to_2d(D_1d, coord, domain)
-            return D_full * inner_vec
-        elseif spec isa ChebyshevBasisSpec
-            # Chebyshev derivative in T basis: S^{-1} * D_0 (memoized per N_z, scale)
-            N_z = spec.N
-            scale = 2.0 / (spec.upper - spec.lower)
-            D_T = _cheb_derivative_operator(N_z, scale)
-            D_full = _lift_to_2d(D_T, coord, domain)
-            return D_full * inner_vec
-        end
+        inner_vec = _evaluate_expr(expr.expr, prob, cache, eigvec, k, ctx)
+        return _differentiate_coefficients!(inner_vec, domain, expr.coord, k)
 
     elseif expr isa BinaryOpNode
         if expr.op == :+
-            return _evaluate_expr(expr.left, prob, cache, eigvec, k) +
-                   _evaluate_expr(expr.right, prob, cache, eigvec, k)
+            return _evaluate_expr(expr.left, prob, cache, eigvec, k, ctx) +
+                   _evaluate_expr(expr.right, prob, cache, eigvec, k, ctx)
         elseif expr.op == :-
-            return _evaluate_expr(expr.left, prob, cache, eigvec, k) -
-                   _evaluate_expr(expr.right, prob, cache, eigvec, k)
+            return _evaluate_expr(expr.left, prob, cache, eigvec, k, ctx) -
+                   _evaluate_expr(expr.right, prob, cache, eigvec, k, ctx)
         elseif expr.op == :*
-            # Check if either side is a scalar
-            lv = _try_scalar(expr.left, prob)
-            rv = _try_scalar(expr.right, prob)
-            if !isnothing(lv)
-                return lv .* _evaluate_expr(expr.right, prob, cache, eigvec, k)
-            elseif !isnothing(rv)
-                return rv .* _evaluate_expr(expr.left, prob, cache, eigvec, k)
-            elseif _is_field_param(expr.left, prob)
-                right_vec = _evaluate_expr(expr.right, prob, cache, eigvec, k)
-                M = discretize_expr_in_T(expr.left, prob, N_per_var)
-                return M * right_vec
-            elseif _is_field_param(expr.right, prob)
-                left_vec = _evaluate_expr(expr.left, prob, cache, eigvec, k)
-                M = discretize_expr_in_T(expr.right, prob, N_per_var)
-                return M * left_vec
-            else
-                # Field * field: multiplication in coefficient space
-                left_vec = _evaluate_expr(expr.left, prob, cache, eigvec, k)
-                right_vec = _evaluate_expr(expr.right, prob, cache, eigvec, k)
-                # Build multiplication operator from left, apply to right
-                cheb_dim = _find_chebyshev_dim(domain)
-                if !isnothing(cheb_dim)
-                    fourier_dim = _find_fourier_dim(domain)
-                    if !isnothing(fourier_dim)
-                        M = _build_2d_coeff_multiply(left_vec, domain, cheb_dim, fourier_dim)
-                    else
-                        M = _complex_multiplication_operator(ComplexF64.(left_vec), length(left_vec))
-                    end
-                    return M * right_vec
-                else
-                    # Fourier-only: convolution
-                    M = if length(domain.resolved_dims) == 2
-                        nslow, nfast = (get_N(domain, dim) for dim in domain.resolved_dims)
-                        _fourier_2d_coeff_multiply(reshape(left_vec, nfast, nslow))
-                    else
-                        fourier_multiply_operator(left_vec, length(left_vec); tol=0.0)
-                    end
-                    return M * right_vec
+            for (factor, operand) in ((expr.left, expr.right), (expr.right, expr.left))
+                _is_coefficient(factor, prob, N_per_var; operators=true) || continue
+                v = _evaluate_expr(operand, prob, cache, eigvec, k, ctx)
+                return _apply_coefficient(factor, v, prob) do param, input
+                    _apply_computed_factor(param, input, prob, ctx)
                 end
             end
+            left_vec = _evaluate_expr(expr.left, prob, cache, eigvec, k, ctx)
+            right_vec = _evaluate_expr(expr.right, prob, cache, eigvec, k, ctx)
+            return _computed_product(left_vec, right_vec, domain)
         end
 
     elseif expr isa UnaryOpNode && expr.op == :-
-        return -_evaluate_expr(expr.expr, prob, cache, eigvec, k)
+        return -_evaluate_expr(expr.expr, prob, cache, eigvec, k, ctx)
 
     elseif expr isa SubstitutionNode
         # Expand substitution and evaluate
         expanded = expand_substitutions(expr, prob.substitutions)
-        return _evaluate_expr(expanded, prob, cache, eigvec, k)
+        return _evaluate_expr(expanded, prob, cache, eigvec, k, ctx)
     end
 
     error("Cannot evaluate expression: $(typeof(expr))")
 end
-
-function _is_field_param(expr::ExprNode, prob::EVP)
-    return expr isa ParamNode &&
-           haskey(prob.parameters, expr.name) &&
-           !(prob.parameters[expr.name] isa Number)
-end
-
 
 """
     reconstruct(cache, prob, eigvec, k, field_name::Symbol) -> Vector{ComplexF64}
 
 Reconstruct a derived variable's coefficient vector from an eigenvector.
 
-Given the solved eigenvector `eigvec` (containing coefficients for all declared
-variables) and wavenumber `k`, computes the derived field using its stored
-operator inverse: `v = H(k) * rhs(eigvec)`.
+The default augmented system stores the derived field in its own block of
+the eigenvector. With `augment_derived=false`, reconstruction applies the
+inverse of the defining operator to the computed right-hand side.
 
 ```julia
-cache = discretize(prob)
-results = solve(cache, [0.1]; sigma_0=0.02)
-eigvec = results[1].eigenvectors[:, 1]
-
-# Reconstruct derived variables:
 v_coeffs = reconstruct(cache, prob, eigvec, 0.1, :v)
-u_coeffs = reconstruct(cache, prob, eigvec, 0.1, :u)
 ```
 """
 function reconstruct(cache::DiscretizationCache, prob::EVP,
-                     eigvec::AbstractVector, k::Float64, field_name::Symbol)
+                     eigvec::AbstractVector, k::Real, field_name::Symbol)
+    _check_eigenvector(cache, eigvec)
+    k = _wavenumber(k)
+    prob = something(cache.source_problem, prob)
     # Augmented (descriptor) form: the derived variable is a real block of the
     # eigenvector — slice it directly instead of recomputing H_k * rhs.
     if !isempty(cache.derived_var_order) && field_name in cache.derived_var_order
         n_real = cache.N_vars - length(cache.derived_var_order)
         di = findfirst(==(field_name), cache.derived_var_order)
         blk = (n_real + di - 1) * cache.N_per_var
-        return ComplexF64.(@view eigvec[blk+1 : blk + cache.N_per_var])
+        return _checked_field(ComplexF64.(@view eigvec[blk+1 : blk + cache.N_per_var]))
     end
 
     haskey(prob.derived_vars, field_name) ||
@@ -255,47 +347,27 @@ function reconstruct(cache::DiscretizationCache, prob::EVP,
     dvar = prob.derived_vars[field_name]
     dc = cache.derived_caches[field_name]
     N_per_var = cache.N_per_var
-    N_vars = cache.N_vars
-    k_vals = Dict{Symbol, Float64}()
-    if isempty(cache.domain.transformed_dims)
-        k_vals[:_total_k] = k
-    else
-        for dim in cache.domain.transformed_dims
-            k_vals[Symbol(:k_, dim)] = k
-        end
-    end
-
-    # H(k) and the discretized RHS term matrices depend only on (field, k) — not
-    # on the eigenvector. Memoize them on the cache so reconstructing many
-    # eigenvectors (reconstruct_all, evaluate_field) pays the block inverses and
-    # the DSL lowering once per (field, k) instead of once per eigenvector.
+    k_vals = _k_values(cache, k)
+    _check_boundary_wavenumber(cache, k_vals)
     memo = cache.reconstruct_memo
-    H_k = get!(memo.Hk, (field_name, k)) do
-        # H(k) is near-dense (N_per_var²); cap the memo so a k-sweep can't hoard memory.
-        length(memo.Hk) >= 8 && empty!(memo.Hk)
-        op_k = dc.op_k0
-        for (kp, mat) in dc.op_k_components
-            coeff = _k_coeff(kp, k_vals)
-            coeff == 0.0 && continue
-            op_k = op_k + coeff * mat
+    # Cache misses can involve a large inverse. Serialize their construction
+    # per cache so tasks never build duplicate inverses or race with eviction.
+    # Keep strong references for the read-only products outside the lock.
+    H_k, rhs_terms = Base.@lock memo.lock begin
+        key = (field_name, isempty(dc.op_k_components) ? 0.0 : k)
+        H = get(memo.Hk, key, nothing)
+        if isnothing(H)
+            H = _derived_inverse(dc, k_vals, cache.domain)
+            length(memo.Hk) >= 8 && delete!(memo.Hk, first(keys(memo.Hk)))
+            memo.Hk[key] = H
         end
-        _sparse_block_inverse(op_k, cache.domain; bcs=dc.bcs)
-    end
-
-    # Expand, lower, and discretize the RHS terms (k-independent) — memoized per field.
-    rhs_terms = get!(memo.rhs, field_name) do
-        rhs_expanded = expand_substitutions(dvar.rhs, prob.substitutions)
-        rhs_lowered = lower_derivatives(rhs_expanded, prob.domain)
-        rhs_distributed = distribute_products(rhs_lowered)
-        rhs_additive = separate_additive_terms(rhs_distributed)
-        terms = Tuple{Int, KPowerKey, SparseMatrixCSC{ComplexF64, Int}}[]
-        for rhs_term in rhs_additive
-            rhs_k_powers, rhs_reduced = extract_k_powers(rhs_term)
-            rhs_mat = _discretize_operator(rhs_reduced, nothing, prob, N_per_var)
-            var_idx = find_target_variable(rhs_reduced, prob.variables)
-            push!(terms, (var_idx, rhs_k_powers, sparse(ComplexF64.(rhs_mat))))
+        # A rank without a row using this field may still need its RHS.
+        rhs = get!(memo.rhs, field_name) do
+            workspace = EVP(prob)
+            terms = _linear_terms(dvar.rhs, workspace)
+            _derived_rhs_matrices(terms, workspace, N_per_var, DiscretizationContext(memo.coeff_tol))
         end
-        terms
+        H, rhs
     end
 
     # Accumulate: result = H(k) * Σ (prod(k_i^p_i) * rhs_op * var_coeffs)
@@ -306,51 +378,38 @@ function reconstruct(cache::DiscretizationCache, prob::EVP,
         var_start = (var_idx - 1) * N_per_var + 1
         var_coeffs = @view eigvec[var_start:var_start+N_per_var-1]
 
-        rhs_vec .+= _k_coeff(rhs_k_powers, k_vals) .* (rhs_mat * var_coeffs)
+        mul!(rhs_vec, rhs_mat, var_coeffs, _k_coeff(rhs_k_powers, k_vals), true)
     end
 
-    return H_k * rhs_vec
+    return _checked_field(H_k * rhs_vec)
 end
 
 """
-    evaluate_field(cache, prob, eigvec, k, expr_fn) -> Vector{ComplexF64}
+    evaluate_field(cache, prob, eigvec, k, expr_fn)
+    evaluate_field(expr_fn, cache, prob, eigvec, k)
 
 Evaluate a general expression on the eigenvector fields.
 
-`expr_fn` is a function that takes a Dict of variable coefficient vectors
-and returns the result. Operators from the cache can be applied.
+`expr_fn` receives a dictionary of coefficient vectors for all declared and
+derived variables. The callback can be the first or last argument, or a
+`do` block.
 
 ```julia
-# Manual field computation:
-v_coeffs = evaluate_field(cache, prob, eigvec, 0.1) do fields
-    # fields[:w], fields[:zeta], fields[:b] are coefficient vectors
-    # Apply operators manually:
-    D_y = get_diff_operator(prob.domain, :y, 1)
-    D_z_T = ...  # build T-basis z-derivative
-    return -D_y * D_z_T * fields[:w] + im * 0.1 * fields[:zeta]
+v_coeffs = evaluate_field(cache, prob, eigvec, 0.1, fields -> fields[:v])
+v_energy = evaluate_field(cache, prob, eigvec, 0.1) do fields
+    sum(abs2, fields[:v])
 end
 ```
 
-For derived variables, use `reconstruct(cache, prob, eigvec, k, :v)` instead.
+Use `reconstruct(cache, prob, eigvec, k, :v)` for just one derived variable.
 """
 function evaluate_field(fn::Function, cache::DiscretizationCache, prob::EVP,
-                        eigvec::AbstractVector, k::Float64)
-    N_per_var = cache.N_per_var
-
-    # Build dict of per-variable coefficient vectors
-    fields = Dict{Symbol, Vector{ComplexF64}}()
-    for (i, var) in enumerate(prob.variables)
-        var_start = (i - 1) * N_per_var + 1
-        fields[var] = eigvec[var_start:var_start+N_per_var-1]
-    end
-
-    # Also add derived variables
-    for (dname, _) in prob.derived_vars
-        fields[dname] = reconstruct(cache, prob, eigvec, k, dname)
-    end
-
-    return fn(fields)
+                        eigvec::AbstractVector, k::Real)
+    return fn(reconstruct_all(cache, prob, eigvec, k))
 end
+
+evaluate_field(cache::DiscretizationCache, prob::EVP, eigvec::AbstractVector, k::Real, fn::Function) =
+    evaluate_field(fn, cache, prob, eigvec, k)
 
 """
     reconstruct_all(cache, prob, eigvec, k) -> Dict{Symbol, Vector{ComplexF64}}
@@ -364,7 +423,10 @@ fields = reconstruct_all(cache, prob, eigvec, 0.1)
 ```
 """
 function reconstruct_all(cache::DiscretizationCache, prob::EVP,
-                         eigvec::AbstractVector, k::Float64)
+                         eigvec::AbstractVector, k::Real)
+    _check_eigenvector(cache, eigvec)
+    k = _wavenumber(k)
+    prob = something(cache.source_problem, prob)
     N_per_var = cache.N_per_var
     fields = Dict{Symbol, Vector{ComplexF64}}()
 
@@ -372,6 +434,7 @@ function reconstruct_all(cache::DiscretizationCache, prob::EVP,
     for (i, var) in enumerate(prob.variables)
         var_start = (i - 1) * N_per_var + 1
         fields[var] = eigvec[var_start:var_start+N_per_var-1]
+        _checked_field(fields[var])
     end
 
     # Derived variables: reconstruct via inverse operator

@@ -67,16 +67,53 @@ Y, Z = meshgrid(domain, :y, :z)
 prob[:B] = vec(@. Ri * Z - Y)  # 2D field, flattened
 ```
 
-Parameters can be: scalars (`Number`), 1D fields (`Vector` of length N_z), 2D fields (`Vector` of length N_y*N_z), or pre-computed operator matrices (`AbstractMatrix` of size N_per_var x N_per_var).
+A parameter can be a scalar, a vertical profile of length `N_z`, a sampled
+field or a precomputed operator. Every entry must be finite. Sampled
+physical fields must be real. Discretization rechecks mutable inputs.
+On a mixed grid, use an `N_z × N_y` matrix or its column-major vector
+`vec(U)`. A profile of length `N_z` broadcasts over the periodic direction.
+On two Fourier axes the last declared coordinate varies fastest. For
+`Domain(y=Fourier(...), z=Fourier(...))`, the matrix has size `(N_z,N_y)`.
+
+BiGSTARS multiplies adjacent sampled factors on the grid before projecting
+the product. Thus `F*G*u`, `G*F*u` and `F*(G*u)` use the same multiplier.
+Choose a grid that resolves the product as well as the individual factors.
+An intervening derivative or matrix keeps the operations separate.
+Known sums such as `(F + G)` are evaluated on the grid before multiplication
+by an unknown. A complex scalar can combine real samples into a complex
+multiplier, as in `(F + c*G)*u` with `prob[:c] = 1im`. Integer samples and
+literals are converted to working precision before arithmetic.
+
+Parameters and derived fields must have distinct names. The parser
+reserves single-argument derivative names such as `dz` for derivatives.
+
+An `N_per_var × N_per_var` matrix acts on the spectral coefficients of
+one variable. Its entries may be complex, as in a Fourier derivative.
+Supply the operator's input and output in the state basis (Chebyshev T
+and Fourier coefficients). For `M*u`, BiGSTARS applies `M` first and then
+converts the result to the equation's ultraspherical basis. In `M*D*u`,
+`D` acts first. A matrix on the right acts on the input state, so
+`dz(u)*M` means `dz(M*u)` and `D*u*M` means `D*(M*u)`. These rules also
+apply in `@compute`. A sampled scalar field on the right still multiplies
+the result, so `dz(u)*F` means `F*dz(u)`.
+
+Macros without a problem argument use the most recently created problem
+in the current Julia task. Pass the problem explicitly when working with
+several problems or sharing one across tasks.
 
 ## Substitutions
 
 Define reusable operator shorthand:
 
 ```julia
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + dz(dz(A))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + dz(dz(A))
 @substitution D4(A)  = Lap(Lap(A))
 ```
+
+Replacing a template updates the expressions that refer to it. If the
+replacement fails validation, the previous definition remains available.
+Inline `@derive` operators have private names.
 
 ## Equations
 
@@ -84,7 +121,7 @@ Write equations using `dx()`, `dy()`, `dz()` for derivatives:
 
 ```julia
 # Standard eigenvalue equation:
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) - E * Lap(Lap(psi))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) + E * LapH(Lap(psi))
 
 # Coupled system:
 @equation sigma * Lap(psi) = U * dx(Lap(psi)) + dz(b)
@@ -93,6 +130,20 @@ Write equations using `dx()`, `dy()`, `dz()` for derivatives:
 # Constraint equation (no eigenvalue — B matrix rows are zero):
 @equation 0 = dz(w) + E * D2(zeta)
 ```
+
+Each nonzero term must contain exactly one unknown and at most one factor
+of the eigenvalue. This also applies after substitution expansion and to
+boundary conditions. Sources such as `sigma*u = u + 3`, nonzero boundary
+values, and polynomial eigenvalue problems are rejected.
+Every field must match a distinct equation, including on periodic grids.
+For division by a numeric constant `c`, set `prob[:invc] = 1/c` in Julia
+and use `invc*u` inside the macro.
+
+A derivative of a known profile is evaluated on its grid. For example,
+`dz(U)*u` multiplies by the derivative of U, while `dz(U*u)` differentiates
+the entire flux. Profiles are constant along transformed coordinates.
+For mixed grids the Chebyshev index varies fastest, even when the domain
+coordinates are declared in reverse order.
 
 ## Derived Variables
 
@@ -122,21 +173,40 @@ Form 2 works with any linear operator expression — derivatives, parameter coef
 
 ### Boundary Conditions for Derived Variables
 
-When the operator has a null space (e.g., `dz(dz(v)) = rhs` is undetermined up to `a + bz`), add BCs with `@derive_bc`:
+The equation `dz(dz(v)) = w` determines `v` only up to a linear function
+of `z`. Two independent conditions on `v` can remove this ambiguity.
 
 ```julia
-@derive v dz(dz(v)) = source_field
+@derive v dz(dz(v)) = w  # w is a declared unknown
 @derive_bc v left(v) = 0
 @derive_bc v right(v) = 0
 ```
 
-For operators like `Dh2 = dx² + dy²` that are invertible per Fourier mode, no BCs are needed.
+Each `@derive_bc` applies to the equation defining the named auxiliary
+variable in both formulations. Use the variable itself or a normal derivative,
+such as `@derive_bc v right(dz(v), z) = 0`. For a coupled or Robin condition
+on auxiliary fields, keep the default augmented formulation and use `@bc`.
 
-The inverse is computed per-wavenumber using sparse block-diagonal inversion (O(N_y * N_z^3) per k), correctly handling k-dependent operators like `Dh2 = dx^2 + dy^2 = -k^2 + dy^2`.
+For a diagnostic definition such as `@derive v v = dz(u)`, the operator
+on `v` has order zero. Use `@bc left(v) = 0` in the augmented formulation
+to impose a zero flux on `u`. Using `@derive_bc` here would remove a row
+from the definition of `v`, so the solver rejects it.
+
+An operator such as `Dh2 = dx² + dy²` needs no vertical conditions.
+Its constant mode is singular when both horizontal wavenumbers vanish.
+
+With `augment_derived=false`, the operator must be invertible at each requested
+wavenumber. A singular Fourier block raises `SingularException`. Supply enough
+independent boundary conditions or reformulate the constraint to fix its nullspace.
 
 ## Boundary Conditions
 
 ### Algebraic BCs (no eigenvalue)
+
+The following are examples of individual conditions. Choose the set required
+by your equations. On an interval `[a,b]`, `left` means `a` and `right` means
+`b`. The derivative `dz` always points toward increasing `z`. For an outward
+normal derivative, use `-dz` on the left and `dz` on the right.
 
 ```julia
 @bc left(psi) = 0                    # Dirichlet
@@ -145,6 +215,36 @@ The inverse is computed per-wavenumber using sparse block-diagonal inversion (O(
 @bc right(dz(dz(psi))) = 0          # Higher-order
 @bc left(psi + b) = 0               # Coupled
 ```
+
+The solver follows each field through its defining equations to find rows
+for its boundary conditions. For example, the two conditions below replace
+rows of the second equation so the first relation holds in every coefficient.
+
+```julia
+using BiGSTARS
+d = Domain(z=Chebyshev(20, [-1,1]))
+p = EVP(d, variables=[:u,:v], eigenvalue=:s)
+@equation p s*u == v
+@equation p s*v == dz(dz(u))
+@bc p left(u) == 0
+@bc p right(u) == 0
+cache = discretize(p)
+```
+
+For an ambiguous system, specify the equation block as the third argument.
+The names follow the order of `variables` and equations. For example,
+`@bc p left(u + v, z, v) = 0` reserves a row in block two while keeping
+both fields in the boundary residual. Explicit targets take priority.
+
+Diagnostic equations keep all their rows. For example, when
+`s*u = -dz(dz(u))` and `v = dz(u)`, the pair `left(v) = 0` and
+`right(u) = 0` uses both available rows of the second-order equation.
+Adding `left(u) = 0` is an error, even if the extra condition explicitly
+targets the diagnostic equation. The same rule applies to `v = s*u + dz(u)`
+and `(s+1)*v = dz(u)`. Both define `v` in terms of `u`, so prescribing
+an extra endpoint value of `v` can contradict the defining equation.
+A standalone evolution equation such as `s*v = 2*v` can still supply
+a row for a dynamic condition on `v`.
 
 ### Dynamic BCs (eigenvalue-dependent)
 
@@ -160,6 +260,57 @@ To state the boundary coordinate explicitly, use the coordinate-qualified form w
 **bare** coordinate name (not a `:symbol`): `left(expr, z)`. Only a **single** Chebyshev
 direction is supported (optionally combined with one Fourier direction); 2-D Chebyshev ×
 Chebyshev domains are not.
+
+Boundary expressions support normal derivatives, derivatives along
+`FourierTransformed()` coordinates, and spatially varying coefficients.
+Derivatives of unknowns in a resolved periodic direction are unsupported.
+For a flux, `dz(F*u)` includes both `dz(F)*u` and `F*dz(u)`.
+
+### Checking conditions
+
+Every condition must be homogeneous and independent of the others. The
+solver checks the boundary equations at each periodic sample. A condition
+like `right(dx(u)) = 0` vanishes at `k_x = 0`, so assembly rejects that
+wavenumber. A dynamic condition may lose rank at an individual eigenvalue.
+The check allows that case.
+
+The rank check includes fully retained diagnostic equations with constant
+coefficients, including sums, normal derivatives and eigenvalue factors.
+An exactly uniform sampled profile acts as a scalar. General projected
+profiles and supplied matrices need not act pointwise at an endpoint.
+With `v = u + dz(u)`, the conditions `left(v) = 0` and
+`left(u + dz(u)) = 0` repeat the same trace. With `v = s*u`, the pair
+`left(u) = 0` and `left(v) = 0` also supplies only one independent condition.
+Both pairs are rejected.
+
+Before assigning rows, the solver combines sampled coefficients on a
+common operator and cancels opposite terms. For example, if `H = 2G`
+at every grid point, `2G*D4(u) - H*D4(u)` adds no differential order.
+Adjacent partial derivatives commute. Multipliers and matrices keep their
+position relative to derivatives.
+
+Assembly checks transformed derivatives at each wavenumber. If the only
+fourth-order term is `dx(dz(dz(dz(dz(u)))))`, it vanishes at `k_x = 0`.
+Four boundary conditions then exceed the available differential order.
+Use a separate problem with the appropriate conditions at that wavenumber.
+
+In a coupled system the solver can match fields to different equations at
+each wavenumber, provided the existing boundary rows still have sufficient
+differential order. It rejects a missing unknown or an impossible matching
+even on a grid without boundaries. This structural check does not establish
+the numerical rank of the full pencil.
+
+Normal derivatives of sampled coefficients use a roundoff tolerance scaled
+to the profile and the endpoint derivative weights. For example, if
+`F(z) = 1 + (z + 1)^2` on `[-1,1]`, the conditions `left(dz(F*u)) = 0`
+and `left(dz(u)) = 0` are identical and cannot be used together.
+
+A warning about missing conditions means fewer rows were replaced than
+the estimated normal differential order. Check the formulation and row
+targets before interpreting the spectrum. In a differential-algebraic
+system the differential orders alone cannot establish well-posedness.
+Check the computed eigenfunctions at both endpoints and repeat the solve
+at a higher resolution to confirm the modes of interest.
 
 ## Discretize and Solve
 
@@ -225,12 +376,14 @@ A, B = assemble(cache, 1.0)  # single transformed direction
 After solving, evaluate any expression on the eigenvector — same DSL syntax:
 
 ```julia
-results = solve(cache, [0.1]; sigma_0=0.02)
-@compute_setup cache results[1].eigenvectors[:, 1] 0.1
-
-@compute v = -dy(dz(w)) + dx(zeta)
-@compute u = -dx(dz(w)) - dy(zeta)
-@compute KE = u * u + v * v
+results = solve(cache, [0.1]; sigma_0=0.0288, n_tries=0)
+if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+    r = only(results)
+    r.converged && size(r.eigenvectors, 2) > 0 || error("No converged mode")
+    @compute_setup cache r.eigenvectors[:, 1] 0.1
+    @compute velocity = v
+    @compute flux = w * zeta
+end
 ```
 
 See [Post-Processing and Visualization](@ref) for details.
@@ -255,7 +408,8 @@ prob[:Vy] = differentiate(V, domain, :y; filter=:exp)
 ## Complete Example (Eady Problem)
 
 ```julia
-using BiGSTARS
+using BiGSTARS, MPI
+import PetscWrap, SlepcWrap
 
 domain = Domain(
     x = FourierTransformed(),
@@ -270,9 +424,10 @@ prob[:U]    = Z .- 0.5
 prob[:E]    = 1e-12
 prob[:dBdy] = -ones(length(Z))
 
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + dz(dz(A))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + dz(dz(A))
 
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) - E * Lap(Lap(psi))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) + E * LapH(Lap(psi))
 
 # Dynamic BCs (eigenvalue-dependent buoyancy condition):
 @bc left(sigma * dz(psi) + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
@@ -284,13 +439,20 @@ results = solve(cache, [0.1]; sigma_0=0.02)
 
 ## Complete Example (Stone 1971 with Derived Variables)
 
+This example keeps the vertical resolution and diffusivity of the full
+[Stone example](literated/Stone1971.md). At `k = 0.1`, the growing mode
+that is uniform in the periodic direction has a growth rate near 0.02879.
+Use the long-wave growth estimate as the shift. The closest eigenvalue
+to a smaller shift can belong to a different Fourier mode.
+
 ```julia
-using BiGSTARS
+using BiGSTARS, MPI
+import PetscWrap, SlepcWrap
 
 domain = Domain(
     x = FourierTransformed(),
     y = Fourier(24, [0, 1]),
-    z = Chebyshev(20, [0, 1])
+    z = Chebyshev(30, [0, 1])
 )
 
 prob = EVP(domain, variables=[:w, :zeta, :b], eigenvalue=:sigma)
@@ -300,7 +462,7 @@ prob[:U]    = Z .- 0.5
 prob[:dUdz] = ones(length(Z))
 prob[:dBdy] = -ones(length(Z))
 prob[:dBdz] = ones(length(Z))
-prob[:E]    = 1e-8
+prob[:E]    = 1e-10
 prob[:eps2] = 0.01
 prob[:eps2inv] = 100.0
 
@@ -323,5 +485,16 @@ prob[:eps2inv] = 100.0
 @bc left(dz(b)) = 0;      @bc right(dz(b)) = 0
 
 cache = discretize(prob)
-results = solve(cache, [0.1]; sigma_0=0.02)
+k = 0.1
+results = solve(cache, [k]; sigma_0=k / (2sqrt(3.0)), n_tries=0)
+if MPI.Comm_rank(MPI.COMM_WORLD) == 0
+    r = only(results)
+    @assert r.converged
+    mode = findfirst(eachindex(r.eigenvalues)) do j
+        fields = reshape(view(r.eigenvectors, :, j), 30, 24, :)
+        sum(abs2, view(fields, :, 1, :)) >= (1 - 1e-6) * sum(abs2, fields)
+    end
+    @assert !isnothing(mode)
+    @assert isapprox(real(r.eigenvalues[mode]), 0.02879; atol=1e-5)
+end
 ```

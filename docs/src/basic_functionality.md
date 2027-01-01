@@ -80,7 +80,9 @@ prob[:U] = vec(U)
 
 ### `to_coefficients(f, coord_type)`
 
-Transform physical-space values to spectral coefficients.
+Transform real or complex physical-space values to spectral coefficients.
+The Chebyshev transform applies the same normalization to the real and
+imaginary parts.
 
 ```julia
 c = to_coefficients(f_values, :chebyshev)
@@ -101,7 +103,8 @@ Chebyshev T coefficients from values at CGL points.
 
 ### `chebyshev_evaluate(c, x)`
 
-Evaluate a Chebyshev expansion via Clenshaw's algorithm.
+Evaluate a Chebyshev expansion via Clenshaw's algorithm. Both vectors
+must use one-based indexing, and `c` must contain at least one coefficient.
 
 ### `fourier_points(N, L)`
 

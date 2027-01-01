@@ -3,6 +3,43 @@ using FFTW
 
 @testset "Transform Round-Trips" begin
 
+    @testset "Large finite intervals and Fourier coefficients" begin
+        d = Domain(z=Chebyshev(10, [0.0,1e308]))
+        points = [0.,5e307,1e308]
+        @test to_physical([0.,1.], d, :z; x=points) ≈ [-1.,0.,1.]
+        @test to_physical([1e308,0.], :fourier) == [1e308,1e308]
+        @test to_coefficients([1e308,1e308], :fourier) == [1e308,0.]
+        @test_throws ArgumentError to_coefficients([NaN,0.], :fourier)
+        @test to_physical(ComplexF64[0.,1e308], :fourier) == [1e308,-1e308]
+        @test_throws ArgumentError to_physical([1e308,1e308], :fourier)
+    end
+
+    @testset "Complex Chebyshev samples and empty expansions" begin
+        for n in (2,7,12)
+            z = chebyshev_points(n)
+            f = @. (1+z) + im*(2-z^2)
+            c = to_coefficients(f,:chebyshev)
+            @test to_physical(c,:chebyshev;x=z) ≈ f
+            @test chebyshev_coefficients(view(f,:)) ≈ c
+            @test real.(c) ≈ chebyshev_coefficients(real.(f))
+            @test imag.(c) ≈ chebyshev_coefficients(imag.(f))
+        end
+        @test_throws ArgumentError chebyshev_evaluate(Float64[],[0.])
+        @test_throws ArgumentError to_physical(ComplexF64[],:chebyshev;x=[0.])
+        @test isempty(chebyshev_evaluate([1.],Float64[]))
+        shifted = Base.IdentityUnitRange(0:1)
+        @test_throws ArgumentError chebyshev_evaluate(shifted, [0.])
+        @test_throws ArgumentError chebyshev_evaluate([1.], shifted)
+    end
+
+    @testset "Filtered single Fourier mode" begin
+        d = Domain(y=Fourier(1, [0, 2π]))
+        for order in (1, 2), f in ([4.0], [3.0+2im])
+            @test differentiate(f, d, :y; order, filter=:exp) == zero(f)
+        end
+        @test BiGSTARS._fourier_filter(:exp, [0.0], 0) == [1.0]
+    end
+
     @testset "Chebyshev: physical -> coefficients -> physical" begin
         N = 32
         x = chebyshev_points(N)
@@ -154,4 +191,69 @@ using FFTW
         @test eltype(df) <: Real
     end
 
+end
+
+@testset "Normalized transforms and products near the Float64 limit" begin
+    for n in (2, 7, 32)
+        d = Domain(y=Fourier(n,[0,2π]), z=Chebyshev(n,[-1,1]))
+        for c in (1e308, complex(1.3e308,1.3e308))
+            f = fill(c, n)
+            for (coord, kind) in ((:y, :fourier), (:z, :chebyshev))
+                coeffs = to_coefficients(f, kind)
+                @test first(coeffs) == c
+                @test all(iszero, coeffs[2:end])
+                @test all(iszero, differentiate(f, d, coord))
+            end
+        end
+    end
+    n = 32
+    d = Domain(y=Fourier(n,[0,2π]))
+    y = gridpoints(d, :y)
+    f = 1e307 .* cos.(y)
+    @test differentiate(f,d,:y) ./ 1e307 ≈ -sin.(y) atol=2e-14
+    @test_throws ArgumentError differentiate(1e308 .* cos.(3y), d, :y)
+    @test_throws ArgumentError to_coefficients([Inf, Inf], :chebyshev)
+    @test_throws ArgumentError to_coefficients([floatmax(Float64),floatmax(Float64),
+                                              -floatmax(Float64),-floatmax(Float64)], :chebyshev)
+    z = chebyshev_points(n)
+    @test chebyshev_coefficients(1e307 .* z) ./ 1e307 ≈ [0.0, 1.0, zeros(n-2)...] atol=2e-14
+    vertical = Domain(z=Chebyshev(n,[-1,1]))
+    @test_throws ArgumentError differentiate(1e308 .* z.^2,vertical,:z)
+    linear = EVP(vertical, variables=[:u], eigenvalue=:s)
+    @equation linear s*u == u
+    @compute_setup discretize(linear) [0.0; 1e308; zeros(n-2)] 0.0
+    @compute slope = dz(u)
+    @test slope == [1e308; zeros(n-1)]
+    p = EVP(d, variables=[:u,:v], eigenvalue=:s)
+    p[:F] = f
+    @equation p s*u == F*u
+    @equation p s*v == v
+    c = discretize(p)
+    A, _ = assemble(c,0.0)
+    dc = [1.0; zeros(n-1)]
+    @test A[1:n,1:n] * dc ./ 1e307 ≈ to_coefficients(cos.(y),:fourier) atol=2e-14
+    @compute_setup c [dc; dc] 0.0
+    @compute product = F*u
+    @test product ./ 1e307 ≈ to_coefficients(cos.(y),:fourier) atol=2e-14
+    for b in (1.0, 1e-308)
+        @compute_setup c [1e308 .* dc; b .* dc] 0.0
+        @compute product = u*v
+        @test product ≈ (1e308*b) .* dc
+    end
+    @compute_setup c [1e308 .* dc; 2 .* dc] 0.0
+    @test_throws ArgumentError (@compute overflow = u*v)
+
+    mixed = Domain(y=Fourier(n,[0,2π]), z=Chebyshev(9, [-1,1]))
+    Y,Z = meshgrid(mixed,:y,:z)
+    q = EVP(mixed, variables=[:u], eigenvalue=:s)
+    q[:F] = @. 1e307 * (1 + Z*cos(Y))
+    @equation q s*u == F*u
+    cache = discretize(q; coeff_tol=0.4)
+    e = [1.0; zeros(length(Y)-1)]
+    expected = copy(e)
+    expected[11] = expected[end-7] = 0.5
+    @test first(assemble(cache,0.0)) * e ./ 1e307 ≈ expected atol=2e-14
+    @compute_setup cache e 0.0
+    @compute product = F*u
+    @test product ./ 1e307 ≈ expected atol=2e-14
 end
