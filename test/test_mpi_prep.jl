@@ -205,6 +205,7 @@ end
         s = BiGSTARS._eps_options(; nev=5, which=:LM, tol=1e-10,
                                   maxiter=300, ncv=0, mat_solver="mumps",
                                   eps_type="krylovschur")
+        @test "-no_signal_handler" in split(s)
         @test occursin("-eps_type krylovschur", s)
         @test occursin("-eps_gen_non_hermitian", s)    # generalized non-Hermitian
         @test occursin("-eps_nev 5", s)

@@ -59,8 +59,10 @@ Let `solve` or `discretize_distributed` initialize MPI before querying
 `MPI.COMM_WORLD`. By default, `solve` also initializes PETSc and SLEPc on
 first use. At normal exit, each rank finalizes the libraries BiGSTARS
 started, in the order SLEPc, PETSc, MPI. If your application supplies the
-solver options and initializes both solver libraries, pass `manage_init=false`
-and handle their shutdown yourself.
+solver options and initializes both solver libraries, include
+`-no_signal_handler` when initializing PETSc to preserve Julia's garbage
+collection signal handlers. Pass `manage_init=false` to `solve` and handle
+shutdown yourself.
 
 If your application initializes MPI, it remains responsible for MPI shutdown.
 With MPI.jl 0.19 on Julia 1.11 and later, use `MPI.Init(; finalize_atexit=false)`

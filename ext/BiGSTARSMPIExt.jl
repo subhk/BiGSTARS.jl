@@ -145,17 +145,15 @@ function _init_library!(initialized, start, stop, opts)
     else
         start(opts)
     end
-    # Both hook stacks run in reverse registration order. PETSc is started
-    # separately, so SlepcFinalize alone will not release it.
+    # Run before a caller's earlier PETSc exit hook, even when MPI.jl
+    # also supports explicit finalization. Both hook stacks run in reverse
+    # order. The native state check prevents a second call to stop().
     cleanup = () -> initialized() && stop()
     if isdefined(MPI, :add_finalize_hook!)
         MPI.add_finalize_hook!(cleanup)
-    else
-        # MPI.jl 0.19 has no finalize hooks. Register after MPI.Init so
-        # cleanup precedes MPI.Finalize on normal, collective shutdown.
-        atexit() do code
-            iszero(code) && !MPI.Finalized() && cleanup()
-        end
+    end
+    atexit() do code
+        iszero(code) && !MPI.Finalized() && cleanup()
     end
     return nothing
 end

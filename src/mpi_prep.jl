@@ -288,7 +288,10 @@ function _eps_options(; nev, which, tol, maxiter, ncv, mat_solver, eps_type,
     haskey(_WHICH_OPT, which) || throw(ArgumentError("unsupported which=$which"))
     isfinite(tol) && tol > 0 || throw(ArgumentError("tol must be finite and positive"))
     transform = which === :LM ? "sinvert" : "shift"
-    opts = "-eps_type $(eps_type) " *
+    # Julia uses SIGSEGV to synchronize GC across threads. Letting PETSc
+    # install and then pop its handlers resets Julia's handler to SIG_DFL.
+    opts = "-no_signal_handler " *
+           "-eps_type $(eps_type) " *
            "-eps_gen_non_hermitian " *                # generalized non-Hermitian pencil (EPS_GNHEP)
            "-eps_nev $(nev) " *
            "-eps_tol $(tol) " *
