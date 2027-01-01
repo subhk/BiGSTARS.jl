@@ -98,7 +98,7 @@ function _extract_k(expr::ExprNode)
             reduced = lr
         elseif lr isa ConstNode && rr isa ConstNode
             # Merge two constant factors into one
-            reduced = ConstNode(lr.value * rr.value)
+            reduced = ConstNode(_coefficient_number(lr.value) * _coefficient_number(rr.value))
         else
             reduced = BinaryOpNode(:*, lr, rr)
         end
@@ -130,7 +130,7 @@ function _extract_k_powers(expr::ExprNode)
         elseif rr isa ConstNode && rr.value == 1.0
             reduced = lr
         elseif lr isa ConstNode && rr isa ConstNode
-            reduced = ConstNode(lr.value * rr.value)
+            reduced = ConstNode(_coefficient_number(lr.value) * _coefficient_number(rr.value))
         else
             reduced = BinaryOpNode(:*, lr, rr)
         end
@@ -159,46 +159,50 @@ This is essential for k-separation: after derivative lowering, expressions like
 `im*k * (k²*psi + dy(dy(psi)))` must become `im*k³*psi + im*k*dy(dy(psi))`
 so that each additive term has a single k-power.
 """
-function distribute_products(expr::ExprNode)
+function distribute_products(expr::ExprNode, can_split=nothing)
+    expand(child) = distribute_products(child, can_split)
     if expr isa BinaryOpNode && expr.op == :*
-        left = distribute_products(expr.left)
-        right = distribute_products(expr.right)
+        left = expand(expr.left)
+        right = expand(expr.right)
+        if !isnothing(can_split) && !can_split(left, right)
+            return BinaryOpNode(:*, left, right)
+        end
 
         # (a + b) * c → a*c + b*c;  (a - b) * c → a*c - b*c
         if left isa BinaryOpNode && left.op in (:+, :-)
-            new_left = distribute_products(BinaryOpNode(:*, left.left, right))
-            new_right = distribute_products(BinaryOpNode(:*, left.right, right))
+            new_left = expand(BinaryOpNode(:*, left.left, right))
+            new_right = expand(BinaryOpNode(:*, left.right, right))
             return BinaryOpNode(left.op, new_left, new_right)
         end
 
         # a * (b + c) → a*b + a*c;  a * (b - c) → a*b - a*c
         if right isa BinaryOpNode && right.op in (:+, :-)
-            new_left = distribute_products(BinaryOpNode(:*, left, right.left))
-            new_right = distribute_products(BinaryOpNode(:*, left, right.right))
+            new_left = expand(BinaryOpNode(:*, left, right.left))
+            new_right = expand(BinaryOpNode(:*, left, right.right))
             return BinaryOpNode(right.op, new_left, new_right)
         end
 
         return BinaryOpNode(:*, left, right)
 
     elseif expr isa BinaryOpNode
-        left = distribute_products(expr.left)
-        right = distribute_products(expr.right)
+        left = expand(expr.left)
+        right = expand(expr.right)
         return BinaryOpNode(expr.op, left, right)
 
     elseif expr isa UnaryOpNode
-        inner = distribute_products(expr.expr)
+        inner = expand(expr.expr)
         expr.op == :+ && return inner
         if expr.op == :- && inner isa BinaryOpNode && inner.op in (:+, :-)
-            return distribute_products(BinaryOpNode(:*, ConstNode(-1.0), inner))
+            return expand(BinaryOpNode(:*, ConstNode(-1.0), inner))
         end
         return UnaryOpNode(expr.op, inner)
 
     elseif expr isa DerivNode
         # Differentiation is linear: d(A + B) → dA + dB, d(A - B) → dA - dB
-        inner = distribute_products(expr.expr)
+        inner = expand(expr.expr)
         if inner isa BinaryOpNode && inner.op in (:+, :-)
-            new_left = distribute_products(DerivNode(inner.left, expr.coord))
-            new_right = distribute_products(DerivNode(inner.right, expr.coord))
+            new_left = expand(DerivNode(inner.left, expr.coord))
+            new_right = expand(DerivNode(inner.right, expr.coord))
             return BinaryOpNode(inner.op, new_left, new_right)
         end
         return DerivNode(inner, expr.coord)

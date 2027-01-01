@@ -70,7 +70,7 @@ Next, we seek normal-mode solutions for $\psi^\text{qg}$ and $q^\text{qg}$ in th
 ```math
 \begin{align}
     [\psi^\text{qg}, q^\text{qg}] = \mathfrak{R}\big([\widetilde{\psi}^\text{qg},
-  \widetilde{q}^\text{qg}] \big)(y, z) e^{i kx-\sigma t},
+  \widetilde{q}^\text{qg}] \big)(y, z) e^{i kx+\sigma t},
 \end{align}
 ```
 where $\widetilde{\psi}^\text{qg}$, $\widetilde{q}^\text{qg}$ are the eigenfunctions
@@ -78,7 +78,7 @@ of $\psi^\text{qg}$ and $q^\text{qg}$, respectively.
 In terms of streamfunction $\psi^\text{qg}$,
 ```math
 \begin{align}
-    [(\sigma + i k U) - \text{E}] \mathscr{L}\widetilde{\psi}^\text{qg}
+    [\sigma + i k U - \text{E} \mathcal{D}_h^2] \mathscr{L}\widetilde{\psi}^\text{qg}
   + i k \partial_y Q^\text{qg} \widetilde{\psi}^\text{qg} &= 0, \,\,\,\,\  \text{for} \,\, 0 < z <1,
 \\
     (\sigma + i k U_{-})\partial_z \widetilde{\psi}^\text{qg}_{-}
@@ -112,6 +112,8 @@ efficient wavenumber sweeps.
 
 ````julia
 using BiGSTARS
+using MPI
+import PetscWrap, SlepcWrap   # import: PetscWrap exports `solve`, which would shadow BiGSTARS.solve
 using Printf
 ````
 
@@ -128,26 +130,10 @@ domain = Domain(
 )
 ````
 
-````
-Domain(x=FourierTransformed(), y=Fourier(N=60, [0.0,1.0]), z=Chebyshev(N=30, [0.0,1.0]))
-````
-
 ## 2. Problem
 
 ````julia
 prob = EVP(domain, variables=[:psi], eigenvalue=:sigma)
-````
-
-````
-EVP Problem
-  Domain: Domain(x=FourierTransformed(), y=Fourier(N=60, [0.0,1.0]), z=Chebyshev(N=30, [0.0,1.0]))
-  Variables: [:psi]
-  Eigenvalue: sigma
-  Parameters: 
-  Equations: 0
-  BCs: 0 (0 dynamic)
-  Substitutions: 
-
 ````
 
 ## 3. Parameters and background state
@@ -158,43 +144,9 @@ H  = 1.0
 Ri = 1.0
 
 prob[:U]    = Z .- 0.5 * H     # along-front velocity: U(z) = z - 1/2
-prob[:Ri]   = Ri               # Richardson number
-prob[:E]    = 1e-12            # Ekman number (hyperviscosity)
+prob[:invRi] = inv(Ri)         # inverse Richardson number
+prob[:E]    = 1e-12            # horizontal PV diffusivity
 prob[:dBdy] = -ones(length(Z)) # dB/dy = -1 for Eady basic state
-````
-
-````
-30-element Vector{Float64}:
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
- -1.0
 ````
 
 Background PV gradient (zero for the Eady problem)
@@ -203,62 +155,20 @@ Background PV gradient (zero for the Eady problem)
 prob[:dQdy] = zeros(length(Z))
 ````
 
-````
-30-element Vector{Float64}:
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
- 0.0
-````
-
 ## 4. Substitutions
 QG PV operator: Lap = dx² + dy² + (1/Ri)*dz²
 For Eady with constant N² = Ri: Lap(A) = dx(dx(A)) + dy(dy(A)) + (1/Ri)*dz(dz(A))
 
 ````julia
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + Ri * dz(dz(A))
-````
-
-````
-BiGSTARS.Substitution(:Lap, [:A], ((dx(dx(A)) + dy(dy(A))) + (Ri * dz(dz(A)))))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + invRi * dz(dz(A))
 ````
 
 ## 5. Governing equation (interior QG PV)
-  sigma * Lap(psi) = U * dx(Lap(psi)) + dQdy * dx(psi) - E * Lap(Lap(psi))
+Horizontal diffusion keeps the vertical problem second order, with one BC per lid.
 
 ````julia
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) + dQdy * dx(psi) - E * Lap(Lap(psi))
-````
-
-````
-1-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation((sigma * Lap(psi)), (((U * dx(Lap(psi))) + (dQdy * dx(psi))) - (E * Lap(Lap(psi)))))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) - dQdy * dx(psi) + E * LapH(Lap(psi))
 ````
 
 ## 6. Boundary conditions
@@ -272,78 +182,57 @@ and puts the sigma side into the B matrix, the rest into A.
 @bc right(sigma * dz(psi) + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
 ````
 
-````
-2-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, (((sigma * dz(psi)) + (U * dx(dz(psi)))) + (dBdy * dx(psi))), 0.0, true)
- BiGSTARS.BoundaryCondition(:right, :z, (((sigma * dz(psi)) + (U * dx(dz(psi)))) + (dBdy * dx(psi))), 0.0, true)
-````
-
 ## 7. Discretize
 
 ````julia
 cache = discretize(prob)
 ````
 
-````
-DiscretizationCache
-  System size: 1800 x 1800 (1 variables, 1800 per var)
-  A components (k-powers): [0, 1, 2, 3, 4]
-  B components (k-powers): [0, 1, 2]
-  Total nnz: 81206 (1.25% dense)
-
-````
-
-## 8. Solve over wavenumbers with adaptive shift
+## 8. Find the growing mode that is uniform in y
 
 ````julia
 function solve_eady(cache, k_values, Ri)
-    growth_rates = zeros(length(k_values))
-    sigma_shift = 0.02
-
-    for (i, k_val) in enumerate(k_values)
-        A, B = assemble(cache, Float64(k_val))
-        solver = EigenSolver(A, B; σ₀=sigma_shift, method=:Krylov, nev=1, which=:LR, sortby=:R)
-        try
-            solve!(solver; verbose=false)
-            λ, _ = get_results(solver)
-            growth_rates[i] = real(λ[1])
-            sigma_shift = real(λ[1])  ## adapt shift for next wavenumber
-        catch
-            growth_rates[i] = NaN
-        end
+    # :LM selects modes near the shift. Use the long-wave growth scale
+    # at small k, then a shift near the middle of the unstable band.
+    results = map(k_values) do k
+        target = min(0.25 * abs(k), 0.21 / sqrt(Ri))
+        only(solve(cache, [k]; sigma_0=target, nev=4, which=:LM, n_tries=0))
     end
 
-    # Results
-    valid_idx = findall(!isnan, growth_rates)
-    if !isempty(valid_idx)
-        idx_max = valid_idx[argmax(growth_rates[valid_idx])]
-        @printf "Most unstable wavenumber: k = %.3f\n" k_values[idx_max]
-        @printf "Maximum growth rate: sigma = %.6f\n" growth_rates[idx_max]
-    else
-        println("No wavenumber converged.")
-    end
-
-    # Compare with analytical Eady solution
+    # Finish every collective solve before inspecting the results on rank 0.
+    MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return Float64[]
+    nz = cache.domain.coords[:z].N
+    ny = cache.domain.coords[:y].N
+    growth_rates = Float64[]
     println("\nComparison with Eady (1949) analytical solution:")
-    for k_test in [0.1, 0.5, 1.0, 1.5]
-        mu = k_test * sqrt(Ri)
-        arg1 = coth(0.5mu) - 0.5mu
-        arg2 = 0.5mu - tanh(0.5mu)
-        sigma_theory = arg1 * arg2 > 0 ? (1.0 / sqrt(Ri)) * sqrt(arg1 * arg2) : 0.0
-        idx = argmin(abs.(collect(k_values) .- k_test))
-        @printf "  k=%.1f: numerical=%.6f, analytical=%.6f\n" k_test growth_rates[idx] sigma_theory
+    for (k, r) in zip(k_values, results)
+        r.converged || error("No converged Eady mode at k=$k")
+        # The first Fourier column is the zero mode. Among modes on
+        # this branch, select the one with the largest real part.
+        uniform = filter(eachindex(r.eigenvalues)) do j
+            field = reshape(view(r.eigenvectors, :, j), nz, ny)
+            sum(abs2, view(field, :, 1)) >= (1 - 1e-6) * sum(abs2, field)
+        end
+        isempty(uniform) && error("No y-uniform Eady mode at k=$k")
+        growth = maximum(real, view(r.eigenvalues, uniform))
+        push!(growth_rates, growth)
+
+        mu = abs(k) * sqrt(Ri) / 2
+        theory = sqrt(max(0.0, (coth(mu) - mu) * (mu - tanh(mu)) / Ri))
+        @printf "  k=%.1f: numerical=%.6f, analytical=%.6f\n" k growth theory
+        isapprox(growth, theory; atol=1e-5) || error("Eady growth rate disagrees at k=$k")
     end
 
+    if !isempty(growth_rates)
+        idx = argmax(growth_rates)
+        @printf "Most unstable sampled wavenumber: k = %.3f\n" k_values[idx]
+        @printf "Maximum growth rate: sigma = %.6f\n" growth_rates[idx]
+    end
     return growth_rates
 end
 
-k_values = [0.1]
+k_values = [0.1, 1.0, 1.6]
 growth_rates = solve_eady(cache, k_values, Ri)
-````
-
-````
-1-element Vector{Float64}:
- 0.02882903442149731
 ````
 
 ---

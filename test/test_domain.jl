@@ -5,6 +5,17 @@ using BiGSTARS: FourierBasisSpec, ChebyshevBasisSpec, get_diff_operator,
 
 @testset "Domain Construction" begin
 
+    @testset "Finite physical intervals" begin
+        for bounds in ([0.0,Inf], [-Inf,1.0], [NaN,1.0], [-floatmax(Float64),floatmax(Float64)],
+                       [0.0,nextfloat(0.0)])
+            @test_throws ArgumentError Fourier(5,bounds)
+            @test_throws ArgumentError Chebyshev(5,bounds)
+        end
+        @test_throws ArgumentError Fourier(N=3,L=Inf)
+        @test_throws ArgumentError Chebyshev(N=3,lower=0.,upper=Inf)
+        @test all(isfinite,gridpoints(Domain(y=Fourier(8,[0.,floatmax(Float64)])),:y))
+    end
+
     @testset "3D domain (x=transformed, y=Fourier, z=Chebyshev)" begin
         domain = Domain(
             x = FourierTransformed(),

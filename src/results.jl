@@ -46,6 +46,15 @@ struct SolverResults
     history::ConvergenceHistory
 end
 
+# Keep ordinary distances at full precision, including subnormals. For
+# distances exceeding floatmax, compare quarter distances after all the
+# representable ones. Scaling before subtraction leaves room for both
+# complex components even at opposite ends of the floating-point range.
+function _target_distance_key(λ, σ)
+    d = abs(λ - σ)
+    return isfinite(d) ? (false, d) : (true, abs(λ / 4 - σ / 4))
+end
+
 """
     sort_eigenvalues!(λ, Χ, by; rev=true, σ=nothing) -> (λ, Χ)
 
@@ -57,7 +66,7 @@ function sort_eigenvalues!(λ::Vector, Χ::Matrix, by::Symbol; rev::Bool=true,
                            σ::Union{Real,Nothing}=nothing)
     if by === :nearest
         σ === nothing && throw(ArgumentError("sortby=:nearest requires the shift σ"))
-        idx = sortperm(λ, by = x -> abs(x - σ))      # ascending: nearest the shift first
+        idx = sortperm(λ, by = x -> _target_distance_key(x, σ))
     else
         sortfun = by == :R ? real : by == :I ? imag : abs
         idx = sortperm(λ, by=sortfun, rev=rev)
@@ -65,22 +74,69 @@ function sort_eigenvalues!(λ::Vector, Χ::Matrix, by::Symbol; rev::Bool=true,
     return λ[idx], Χ[:, idx]
 end
 
-# Validate each finite eigenpair against its own images under A and B. A small
-# mass can simply reflect equation units. Scaling by max(1, |λ|) treats near-zero
-# eigenvalues with an absolute tolerance and limits overflow for large λ.
-function _mode_residual_norms(λ, ax, bx)
-    scale = max(1.0, abs(λ))
-    residual = 0.0
-    for i in eachindex(ax, bx)
-        residual = max(residual, abs(ax[i] / scale - (λ / scale) * bx[i]))
+# A shift-and-invert solve cannot factor A - σB at a known eigenvalue.
+# Recovering λ from a shifted solve can lose digits near zero. Bound this
+# cancellation by the rounding scale of the source shift. A fixed absolute
+# tolerance would mark every nearby shift as singular in small units.
+function _at_shift(λ, σ, tol, source_shift=σ)
+    scale = max(_component_max(λ), abs(σ))
+    roundoff = 64eps(max(scale, abs(source_shift)))
+    return abs(λ-σ) <= max(roundoff, tol * scale)
+end
+
+# A numeric ϵ is an absolute tolerance in the caller's eigenvalue units.
+# With the default, compare relative distances in safe common units.
+function _stable_leads(a, b, ϵ)
+    isnothing(ϵ) || return abs(a - b) < ϵ
+    scale = max(_component_max(a), _component_max(b))
+    iszero(scale) && return true
+    x, y = a / scale, b / scale
+    return abs(x-y) < 1e-5 * max(abs(x), abs(y))
+end
+
+# Compare complete, residual-checked batches in order of distance from the
+# requested target. Do not splice together different bases of a repeated
+# eigenspace. Within solver precision retain the earlier attempt unless the
+# new one supplies a closer subsequent mode or fills a missing requested mode.
+function _prefer_target_batch(candidate, best, target, nev, tol)
+    for i in 1:min(nev, length(candidate), length(best))
+        a, b = candidate[i], best[i]
+        # Compare in common units, including when the whole spectrum is
+        # much smaller than one. Scaling first also avoids overflow in a-σ.
+        scale = max(abs(target), _component_max(a), _component_max(b))
+        iszero(scale) && continue
+        σ = target / scale
+        da, db = abs(a / scale - σ), abs(b / scale - σ)
+        abs(da - db) <= max(tol, 8eps(Float64)) && continue
+        return da < db
     end
-    return [residual, maximum(abs, ax; init=0.0) / scale, maximum(abs, bx; init=0.0)]
+    return min(length(candidate), nev) > min(length(best), nev)
+end
+
+# Validate each finite eigenpair against its own images under A and B. A small
+# mass can simply reflect equation units. Use the largest real or imaginary
+# component throughout. A complex number can have two finite components but
+# an infinite magnitude, which would zero out the normalized residual.
+function _mode_residual_norms(λ, ax, bx)
+    scale = max(1.0, _component_max(λ))
+    normalized = λ / scale
+    residual = scaled_a = mass = 0.0
+    for i in eachindex(ax, bx)
+        a, b = ax[i] / scale, bx[i]
+        residual = max(residual, _component_max(a - normalized * b))
+        scaled_a = max(scaled_a, _component_max(a))
+        mass = max(mass, _component_max(b))
+    end
+    return [residual, scaled_a, mass]
 end
 
 function _is_finite_mode(λ, norms, tol)
     residual, scaled_a, mass = norms
-    return isfinite(λ) && all(isfinite, norms) && mass > 0 &&
-           residual <= max(sqrt(tol), sqrt(eps(Float64))) * (scaled_a + mass)
+    isfinite(λ) && all(isfinite, norms) && mass > 0 || return false
+    # The sum of two finite norms can exceed floatmax.
+    scale = max(scaled_a, mass)
+    return residual / scale <= max(sqrt(tol), sqrt(eps(Float64))) *
+                               (scaled_a / scale + mass / scale)
 end
 
 """

@@ -1,8 +1,8 @@
 # Distributed (MPI) eigensolver
 
 BiGSTARS solves eigenproblems across MPI ranks using SLEPc over PETSc — this is
-the package's only eigensolver. Assembly stays serial on rank 0; the
-shift-and-invert factorization and the Krylov eigensolve are distributed. The
+the package's only eigensolver. Each rank assembles its own matrix rows and participates
+in the shift-and-invert factorization and Krylov eigensolve. The
 entrypoint is [`solve`](@ref), provided by the package extension `BiGSTARSMPIExt`,
 which activates when `MPI`, `PetscWrap`, and `SlepcWrap` are all imported.
 
@@ -55,6 +55,14 @@ results = solve(cache, k_values;
 
 Run with `mpiexec -n P julia --project=. script.jl`.
 
+Let `solve` or `discretize_distributed` initialize MPI before querying
+`MPI.COMM_WORLD`. BiGSTARS then handles normal MPI shutdown. If your
+application already manages MPI, it retains responsibility for shutdown.
+With MPI.jl 0.19 on Julia 1.11 and later, use
+`MPI.Init(; finalize_atexit=false)` and call `MPI.Finalize()` on all ranks
+after the last operation. The default exit hook in that MPI.jl release
+uses an incompatible Julia runtime interface.
+
 ### Parallel across wavenumbers (`ngroups`)
 
 By default (`ngroups=1`) all ranks collaborate on one wavenumber's pencil at a
@@ -64,14 +72,21 @@ group solving its subset on its own sub-communicator while the matrix of each
 pencil is still distributed across that group's ranks. Results are gathered to
 global rank 0.
 
-```julia
+```bash
 # 8 ranks, 4 groups of 2: 4 wavenumbers solved concurrently, each pencil on 2 ranks
 mpiexec -n 8 julia --project=. -e '... solve(cache, k_values; sigma_0=0.02, nev=5, ngroups=4) ...'
 ```
 
 Pick `ngroups` to balance across-wavenumber concurrency (more groups) against
-per-solve distribution (larger groups). Assembly of each pencil is still serial on
-its group's rank 0.
+per-solve distribution (larger groups). Each group assembles its pencil across its own ranks.
+
+Give every rank the same finite, real wavenumbers and solver settings.
+The powers of each wavenumber used by the equations must also remain finite.
+BiGSTARS checks agreement across ranks before splitting the sweep.
+If a group reports an assembly or solver error, all ranks leave the
+sweep with an exception before collecting results.
+If the initial shift makes the matrix singular, choose a nearby shift
+and call `solve` again on all ranks.
 
 ### Lower per-rank memory: `discretize_distributed`
 
@@ -87,17 +102,41 @@ cache = discretize_distributed(prob; ngroups=4)
 results = solve(cache, k_values; sigma_0=0.02, nev=5, ngroups=4)
 ```
 
-Notes: each rank builds only its owned rows directly (no full operator is materialized on
-any rank), so peak build memory and build time drop ~1/`psize` (`psize = nprocs ÷ ngroups`).
-The derived-variable caches (`augment_derived=false`) are kept full per rank — they are small
-(per-variable, not full-system) but not row-reduced. The returned cache is tied to this rank +
-`ngroups` (not portable). A plain `discretize` cache works with `solve` exactly as before.
+Call `discretize_distributed` collectively on `MPI.COMM_WORLD` with the
+same problem and settings. The routine assigns the row ranges. If any
+rank fails during validation or local assembly, every rank raises an
+exception before returning a cache. The ranks also check agreement on
+problem size, group count, `augment_derived` and `coeff_tol`.
+
+The cache is tied to the rank and group layout. Each rank writes the interior
+and boundary entries for its own rows. A varying boundary field may still
+require samples from the full periodic grid for its Fourier transform.
+General operator products and legacy derived inverses can also occupy full
+blocks. Memory savings depend on the problem and partition.
+
+Every rank checks boundary independence, including ranks that hold no
+boundary rows. When a condition depends on a transformed wavenumber,
+`solve` checks the full sweep before splitting MPI groups. A value that
+causes a condition to vanish or duplicate another condition raises
+`ArgumentError` on all ranks before the first factorization.
+
+### Reusing the sparse pattern
+
+For a wavenumber sweep with the default augmented formulation, set
+`reuse_factorization=true` to reuse the PETSc matrices and SLEPc solver
+within each group. The group allocates a fixed row pattern covering all
+powers of the wavenumber and refills the values in place, including zeros
+when a term disappears. Numerical values still change at each wavenumber.
+This option is incompatible with legacy elimination of derived variables.
+Use a fresh process when changing the option because SLEPc reads its
+initialization options once. See [Measuring memory allocations](@ref) for
+a per-rank benchmark.
 
 ## Worked example: Eady baroclinic instability
 
 The full runnable script is
 [`examples/eady_mpi.jl`](https://github.com/subhk/BiGSTARS.jl/blob/main/examples/eady_mpi.jl).
-You build the problem with the **same DSL** as always; `solve` runs it across ranks.
+Each rank builds the same problem and stores only its share of the matrix rows.
 
 ```julia
 using BiGSTARS
@@ -105,7 +144,7 @@ using MPI
 import PetscWrap, SlepcWrap
 using Printf
 
-# Build the EVP (runs on every rank; only rank-0's matrices get used)
+# Build the same EVP on every rank.
 domain = Domain(x = FourierTransformed(),
                 y = Fourier(60, [0, 1]),
                 z = Chebyshev(40, [0, 1]))
@@ -114,22 +153,23 @@ prob = EVP(domain, variables=[:psi], eigenvalue=:sigma)
 Y, Z = gridpoints(domain, :y, :z)
 Ri = 1.0
 prob[:U]    = Z .- 0.5
-prob[:Ri]   = Ri
+prob[:invRi] = inv(Ri)
 prob[:E]    = 1e-12
 prob[:dBdy] = -ones(length(Z))
 prob[:dQdy] = zeros(length(Z))
 
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + Ri * dz(dz(A))
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) + dQdy * dx(psi) - E * Lap(Lap(psi))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + invRi * dz(dz(A))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) - dQdy * dx(psi) + E * LapH(Lap(psi))
 @bc left(sigma * dz(psi)  + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
 @bc right(sigma * dz(psi) + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
 
-cache = discretize(prob)
+cache = discretize_distributed(prob)
 
-# Distributed solve: one eigenproblem at k = 1.0, across all ranks.
-# sigma_0 is the shift-and-invert target; the nev modes nearest it come back.
+# Solve one eigenproblem at k = 1.0 across all ranks.
+# The growth rate is about 0.25. A 0.5% shift step helps resolve the lid traces.
 results = solve(cache, [1.0];
-                sigma_0=0.2, nev=6, which=:LM,
+                sigma_0=0.25, Δσ₀=0.005, nev=6, which=:LM,
                 tol=1e-10, mat_solver=:mumps)
 
 # Only rank 0 has populated results; other ranks get empty markers.
@@ -152,17 +192,27 @@ end
 # 1. Build complex-scalar PETSc + SLEPc; export PETSC_DIR / PETSC_ARCH / SLEPC_DIR
 #    ./configure --with-scalar-type=complex --download-mumps --download-scalapack
 
-# 2. Bind MPI.jl to the SAME MPI used for PETSc, in an env with the weakdeps
-#    (the repo's test/mpi environment works):
-julia --project=test/mpi -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
-julia --project=test/mpi -e 'using MPIPreferences; MPIPreferences.use_system_binary()'
+# 2. From the repository root, use the examples environment.
+# The registered wrappers use MPI.jl 0.19, which reads these options at build time.
+export JULIA_MPI_BINARY=system
+export JULIA_MPIEXEC="$(command -v mpiexec)"
+export JULIA_MPICC="$(command -v mpicc)"
+JULIA_PKG_PRECOMPILE_AUTO=0 julia --project=examples -e 'using Pkg; Pkg.instantiate(); Pkg.build("MPI")'
+mpiexec -n 4 julia --project=examples examples/eady_mpi.jl
 ```
 
-Then launch across, e.g., four ranks:
+The examples manifest was generated with Julia 1.10. If a newer Julia
+reports a version mismatch, run
+`julia --project=examples -e 'using Pkg; Pkg.resolve()'`
+from the repository root to refresh the local manifest before building MPI.
 
-```bash
-mpiexec -n 4 julia --project=test/mpi examples/eady_mpi.jl
-```
+Use the MPI installation that built PETSc. For an installation outside the
+standard search path, set `JULIA_MPI_PATH` to its prefix before building MPI.jl.
+If MPI.jl cannot identify its ABI, specify `JULIA_MPI_ABI=MPICH` or
+`JULIA_MPI_ABI=OpenMPI` to match the installed library. The registered wrappers
+look for `libpetsc.so` and `libslepc.so` under the respective library directories.
+On macOS, a private directory with symlinks to the corresponding complex
+`.dylib` files can provide those names.
 
 ## Notes
 
@@ -171,6 +221,19 @@ mpiexec -n 4 julia --project=test/mpi examples/eady_mpi.jl
   invertible `B`. These selectors solve once using a zero shift.
 - `mat_solver` picks the parallel direct solver for the inner solves
   (`:mumps`, `:superlu_dist`, or `:petsc`).
-- For `which=:LM`, `solve` runs an adaptive-σ retry loop (`n_tries`, `Δσ₀`, `incre`, `ϵ`) around
-  `sigma_0`, and gathers eigenvectors to rank 0 for reconstruction.
-```
+- For `which=:LM`, each adaptive retry targets its own shift. Use
+  `n_tries`, `Δσ₀`, `incre` and `ϵ` to control the retries.
+  The default `ϵ=nothing` tests relative agreement at 1e-5. A numeric
+  `ϵ` sets an absolute tolerance in eigenvalue units, and `ϵ=0` disables
+  early stopping. If the initial attempt yields no mode, the solver
+  tries both sides of the shift before stopping early.
+  `result.history.eigenvalues` records the leading mode at each attempted
+  shift. The returned eigenpairs come from one attempt and are ordered by
+  distance from the original `sigma_0`. The solver compares up to `nev` modes,
+  starting with the closest. `result.final_shift` identifies the selected
+  attempt, which can be earlier than the last retry. Set `n_tries=0` to run
+  only at `sigma_0`. If a retry shift coincides numerically with a previously
+  converged, residual-checked eigenvalue, the group skips that singular
+  factorization and keeps the earlier batch eligible. The skipped shift
+  appears in `history.attempts` with `converged=false` and a reason in
+  `history.errors`. Other native solver exceptions still propagate.

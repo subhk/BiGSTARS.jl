@@ -11,8 +11,9 @@ Write your equations — the code does the rest.
 
 ```julia
 prob = EVP(domain, variables=[:psi], eigenvalue=:sigma)
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + dz(dz(A))
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) - E * Lap(Lap(psi))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + dz(dz(A))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) + E * LapH(Lap(psi))
 @bc left(psi) = 0
 @bc right(psi) = 0
 cache = discretize(prob)

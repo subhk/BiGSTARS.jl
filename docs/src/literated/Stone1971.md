@@ -249,6 +249,8 @@ as a parameter scaling the vertical derivatives.
 
 ````julia
 using BiGSTARS
+using MPI
+import PetscWrap, SlepcWrap   # import: PetscWrap exports `solve`, which would shadow BiGSTARS.solve
 using Printf
 ````
 
@@ -262,28 +264,11 @@ domain = Domain(
 )
 ````
 
-````
-Domain(x=FourierTransformed(), y=Fourier(N=60, [0.0,1.0]), z=Chebyshev(N=30, [0.0,1.0]))
-````
-
 ## 2. Problem — 3-variable system (w, zeta, b)
-The cross-front velocity v and along-front velocity u are derived from w and zeta
-via the inverse horizontal Laplacian. The DSL handles this automatically.
+The cross-front velocity v is an auxiliary unknown coupled to w and zeta.
 
 ````julia
 prob = EVP(domain, variables=[:w, :zeta, :b], eigenvalue=:sigma)
-````
-
-````
-EVP Problem
-  Domain: Domain(x=FourierTransformed(), y=Fourier(N=60, [0.0,1.0]), z=Chebyshev(N=30, [0.0,1.0]))
-  Variables: [:w, :zeta, :b]
-  Eigenvalue: sigma
-  Parameters: 
-  Equations: 0
-  BCs: 0 (0 dynamic)
-  Substitutions: 
-
 ````
 
 ## 3. Parameters and background state
@@ -302,10 +287,6 @@ prob[:eps2] = eps^2              # ε²
 prob[:eps2inv] = 1.0 / eps^2     # 1/ε²
 ````
 
-````
-99.99999999999999
-````
-
 ## 4. Substitutions
 
 ````julia
@@ -314,24 +295,11 @@ prob[:eps2inv] = 1.0 / eps^2     # 1/ε²
 @substitution D4(A)  = D2(D2(A))
 ````
 
-````
-BiGSTARS.Substitution(:D4, [:A], D2(D2(A)))
-````
-
 ## 5. Derived variables
-v and u are the cross-front and along-front velocity components,
-defined implicitly by:
-  (dx² + dy²)(v) = -dy(dz(w)) + dx(zeta)
-  (dx² + dy²)(u) = -dx(dz(w)) - dy(zeta)
-The DSL computes the inverse operator and substitutes v, u automatically.
-v = cross-front velocity, defined by: Dh2(v) = -dy(dz(w)) + dx(zeta)
+The default discretization keeps the equation for v in the sparse pencil.
 
 ````julia
 @derive v dx(dx(v)) + dy(dy(v)) = -dy(dz(w)) + dx(zeta)
-````
-
-````
-BiGSTARS.DerivedVariable(:v, :_derive_v, (-(dy(dz(w))) + dx(zeta)), BiGSTARS.BoundaryCondition[])
 ````
 
 ## 6. Governing equations
@@ -344,34 +312,16 @@ w-equation: σ*ε²*D²(w) = -ε²*U*dx(D²(w)) + ε²*E*D⁴(w) - dz(ζ) + Dh²
 @equation sigma * eps2 * D2(w) = -eps2 * U * dx(D2(w)) + eps2 * E * D4(w) - dz(zeta) + Dh2(b)
 ````
 
-````
-1-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation(((sigma * eps2) * D2(w)), (((((-(eps2) * U) * dx(D2(w))) + ((eps2 * E) * D4(w))) - dz(zeta)) + Dh2(b)))
-````
-
 ζ-equation: σ*ζ = ∂zU*dy(w) + dz(w) - U*dx(ζ) + E*D²(ζ)
 
 ````julia
 @equation sigma * zeta = dUdz * dy(w) + dz(w) - U * dx(zeta) + E * D2(zeta)
 ````
 
-````
-2-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation(((sigma * eps2) * D2(w)), (((((-(eps2) * U) * dx(D2(w))) + ((eps2 * E) * D4(w))) - dz(zeta)) + Dh2(b)))
- BiGSTARS.Equation((sigma * zeta), ((((dUdz * dy(w)) + dz(w)) - (U * dx(zeta))) + (E * D2(zeta))))
-````
-
 b-equation: σ*b = -∂zB*w - ∂yB*v - U*dx(b) + E*D²(b)
 
 ````julia
 @equation sigma * b = -dBdz * w - dBdy * v - U * dx(b) + E * D2(b)
-````
-
-````
-3-element Vector{BiGSTARS.Equation}:
- BiGSTARS.Equation(((sigma * eps2) * D2(w)), (((((-(eps2) * U) * dx(D2(w))) + ((eps2 * E) * D4(w))) - dz(zeta)) + Dh2(b)))
- BiGSTARS.Equation((sigma * zeta), ((((dUdz * dy(w)) + dz(w)) - (U * dx(zeta))) + (E * D2(zeta))))
- BiGSTARS.Equation((sigma * b), ((((-(dBdz) * w) - (dBdy * v)) - (U * dx(b))) + (E * D2(b))))
 ````
 
 ## 7. Boundary conditions
@@ -384,29 +334,11 @@ w: rigid lid (Dirichlet) + free-slip (d²w/dz²=0)
 @bc right(dz(dz(w))) = 0
 ````
 
-````
-4-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
-````
-
 zeta: free-slip (Neumann)
 
 ````julia
 @bc left(dz(zeta)) = 0
 @bc right(dz(zeta)) = 0
-````
-
-````
-6-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(zeta), 0.0, false)
 ````
 
 b: zero buoyancy flux (Neumann)
@@ -416,55 +348,43 @@ b: zero buoyancy flux (Neumann)
 @bc right(dz(b)) = 0
 ````
 
-````
-8-element Vector{BiGSTARS.BoundaryCondition}:
- BiGSTARS.BoundaryCondition(:left, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, w, 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(dz(w)), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(zeta), 0.0, false)
- BiGSTARS.BoundaryCondition(:left, :z, dz(b), 0.0, false)
- BiGSTARS.BoundaryCondition(:right, :z, dz(b), 0.0, false)
-````
-
 ## 8. Solve
 
 ````julia
 function solve_Stone1971(k_val::Float64)
     cache = discretize(prob)
-    results = solve(cache, [k_val]; sigma_0=0.02, method=:Krylov)
+    # Target the y-uniform branch using its leading long-wave growth.
+    target = k_val / (2sqrt(3.0))
+    result = only(solve(cache, [k_val]; sigma_0=target, n_tries=0))
 
-    if results[1].converged
-        lambda = results[1].eigenvalues[1]
-        @printf "Numerical growth rate at k=%.1f: %1.4e%+1.4eim\n" k_val real(lambda) imag(lambda)
+    # Only rank 0 has populated results.
+    MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return true
 
-        Ri_val = Ri
-        eps_val = eps
-        cnst = 1.0 + Ri_val + 5.0 * eps_val^2 * k_val^2 / 42.0
-        lambda_theory = 1.0 / (2.0 * sqrt(3.0)) * (k_val - 2.0 / 15.0 * k_val^3 * cnst)
-        @printf "Analytical solution of Stone (1971): %f\n" lambda_theory
-
-        return abs(real(lambda) - lambda_theory) < 1e-3
-    else
-        @warn "Solver did not converge at k = $k_val"
-        return false
+    result.converged || error("No converged Stone mode at k=$k_val")
+    # SLEPc can return extra eigenpairs. Take the nearest y-uniform
+    # mode, checking all four coefficient blocks of each candidate.
+    nz, ny = domain.coords[:z].N, domain.coords[:y].N
+    mode = findfirst(eachindex(result.eigenvalues)) do j
+        fields = reshape(view(result.eigenvectors, :, j), nz, ny, :)
+        sum(abs2, view(fields, :, 1, :)) >= (1 - 1e-6) * sum(abs2, fields)
     end
-end
-````
+    isnothing(mode) && error("No y-uniform Stone mode at k=$k_val")
+    lambda = result.eigenvalues[mode]
+    @printf "Numerical growth rate at k=%.1f: %1.4e%+1.4eim\n" k_val real(lambda) imag(lambda)
 
-````
-solve_Stone1971 (generic function with 1 method)
+    cnst = 1.0 + Ri + 5.0 * eps^2 * k_val^2 / 42.0
+    lambda_theory = target * (1 - 2.0 / 15.0 * k_val^2 * cnst)
+    @printf "Analytical solution of Stone (1971): %f\n" lambda_theory
+    isapprox(real(lambda), lambda_theory; atol=1e-3) ||
+        error("Stone growth rate disagrees at k=$k_val")
+    return true
+end
 ````
 
 ## Result
 
 ````julia
 solve_Stone1971(0.1)
-````
-
-````
-true
 ````
 
 ---

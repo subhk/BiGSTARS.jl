@@ -49,23 +49,27 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 
 ## 3. Build the documentation
 
-The documentation has its own environment in ``docs/Project.toml``
+The documentation has its own environment in `docs/Project.toml`. Run these
+commands from the repository root to build against your checkout.
 
-### Step 1: Instantiate the docs environment
-**From the shell:**
+### Step 1. Set up the docs environment
 
-```julia
-julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+```sh
+julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
 ```
 
-### Step 2: Build the docs
+### Step 2. Build the docs
 
-```julia
-julia --project=docs -e 'include("docs/make.jl")'
+```sh
+julia --project=docs docs/make.jl
 ```
 
 The HTML files will be written to ``docs/build/``.
 Open ``docs/build/index.html`` in a browser to preview.
+
+Run `julia --project=docs docs/test.jl` to check local and CI links,
+the generated rotating convection example, and preservation of existing
+data files in isolated builds. These checks do not deploy the site.
 
 If you change the public API or examples, please update the docs and make sure they build without errors.
 

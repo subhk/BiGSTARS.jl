@@ -1,23 +1,24 @@
 module BiGSTARSMPIExt
 
 using BiGSTARS
-using BiGSTARS: _to_csr, _csr_block_nnz_split, _eps_options,
-                _sigma_schedule, _group_indices, _petsc_ownership, assemble_rows,
+using BiGSTARS: _assemble_csr, _csr_block_nnz_split, _eps_options,
+                _sigma_schedule, _group_indices, _petsc_ownership, _prefer_target_batch,
+                _target_distance_key,
                 SolverResults, ConvergenceHistory, _mode_residual_norms, _is_finite_mode,
-                sort_eigenvalues!, _discretize_n_total, _union_block_nnz, _union_template, _fill_union_values!
+                _discretize_n_total, _union_block_nnz, _union_template, _fill_union_values!
 using MPI
 using PetscWrap
 using SlepcWrap
-using SparseArrays
+using LinearAlgebra: SingularException
 using Printf: @printf
 
 # ==============================================================================
 # BiGSTARSMPIExt — distributed eigensolver backend over SLEPc/PETSc, the package's
 # sole eigensolve backend (loaded when MPI, PetscWrap, SlepcWrap are all imported).
 #
-# Each rank builds ONLY its owned rows of A,B directly (discretize with row_range —
-# no full operator is materialized on any rank, no rank-0 build, no scatter) and inserts them
-# into a distributed PETSc MatMPIAIJ. SLEPc's EPS solves the generalized pencil
+# Each rank builds its owned rows of A,B directly (discretize with row_range)
+# and inserts them into a distributed PETSc MatMPIAIJ.
+# SLEPc's EPS solves the generalized pencil
 # with a shift-and-invert spectral transform; an adaptive-σ loop retargets the
 # transform per attempt via EPSSetTarget until the eigenvalue at the shift is
 # stable. Eigenvectors are gathered to rank 0, where SolverResults is built.
@@ -102,6 +103,24 @@ end
 const _SLEPC_INITED = Ref(false)
 const _SLEPC_OPTS = Ref{String}("")
 
+function _ensure_mpi_initialized()
+    MPI.Initialized() && return
+    # The MPI.jl 0.19 exit hook calls jl_current_exception without the task
+    # argument required by Julia 1.11+. Use Julia's public exit code instead.
+    # Older MPI releases may not expose the keyword. MPI.jl 0.20 manages its
+    # own hook, and externally initialized MPI remains caller-owned.
+    if Base.pkgversion(MPI) < v"0.20" && hasmethod(MPI.Init, Tuple{}, (:finalize_atexit,))
+        MPI.Init(; finalize_atexit=false)
+        atexit() do code
+            # Finalization is collective. Avoid hanging on a failed rank.
+            iszero(code) && !MPI.Finalized() && MPI.Finalize()
+        end
+    else
+        MPI.Init()
+    end
+    return nothing
+end
+
 """Throw a clear error if PETSc was built with real scalars (results would be wrong)."""
 function _assert_complex_scalars()
     if !(PetscScalar <: Complex)
@@ -111,95 +130,141 @@ function _assert_complex_scalars()
 end
 
 # ------------------------------------------------------------------------------
-# Build the distributed PETSc matrix from scattered CSR row-blocks
+# Build the distributed PETSc matrix from the local CSR rows
 # ------------------------------------------------------------------------------
 
-"""Fill an already-created PETSc matrix `M` from a local owned-row slice `rows`
-(`nrows × N`, global columns), owned global rows `[rstart,rend)`. No scatter."""
+"""Fill a PETSc matrix from the CSR arrays of its owned rows `[rstart,rend)`."""
 function _fill_mat!(M, rows, rstart::Integer, rend::Integer, comm::MPI.Comm)
-    rowptr, colind, vals = _to_csr(rows)                       # CSR of the local slice
+    rowptr, colind, vals = rows
     d_nnz, o_nnz = _csr_block_nnz_split(rowptr, colind, 0, rend - rstart, rstart, rend)
     _prealloc!(M, MPI.Comm_size(comm), d_nnz, o_nnz) || _pw_set_up(M)
-    _insert_rows!(M, rstart, rowptr, colind, vals)            # global rows rstart..rend-1
+    _collective_step(comm, "row insertion") do
+        _insert_rows!(M, rstart, rowptr, colind, vals)
+    end
     _pw_assembly_begin(M)
     _pw_assembly_end(M)
     return M
 end
 
-"""Refill an existing PETSc matrix `M`'s values in place for a new wavenumber by INSERT-ing
-the owned-row slice `rows`. `rows` carries the full union structure from
-`_fill_union_values!`, including zeros at absent entries — then INSERT_VALUES
-overwrites EVERY preallocated slot, leaving no stale values from a previous wavenumber. This
-needs no zero-out pass, so it works on PetscWrap 0.1.5, which leaves `MatZeroEntries`
-unwrapped. `M` must already be preallocated for the union pattern (see `_create_union_mat`);
-no reallocation occurs."""
-function _refill_mat!(M, rows, rstart::Integer, rend::Integer)
-    rowptr, colind, vals = _to_csr(rows)
-    _insert_rows!(M, rstart, rowptr, colind, vals)
+# Every union entry, including zeros, is inserted at each k. The same CSR
+# arrays and PetscWrap row buffers last for the entire sweep.
+function _refill_mat!(M, work, components, k_vals, comm)
+    _collective_step(comm, "row update") do
+        csr = _fill_union_values!(work.csr, components, k_vals)
+        _insert_rows!(M, csr.rstart, csr.rowptr, csr.colind, csr.vals, work.buffers)
+    end
     _pw_assembly_begin(M)
     _pw_assembly_end(M)
     return M
 end
 
-"""Create a distributed PETSc matrix preallocated ONCE for the union of all `components`'
-k-power patterns (constant across the sweep), so values can be refilled per wavenumber with
-`_refill_mat!` without growing rows. Returns `(M, rstart, rend)` (owned 0-based row range)."""
-function _create_union_mat(components, N::Integer, comm::MPI.Comm)
-    M = _pw_mat_create(comm)
-    _pw_set_sizes(M, PETSC_DECIDE, PETSC_DECIDE, PetscInt(N), PetscInt(N))
-    _pw_set_from_options(M)
-    rstart, rend = _pw_ownership_range(M)
-    d_nnz, o_nnz = _union_block_nnz(components, rstart, rend, N)
+function _prepare_union!(M, components, rstart, rend, N, comm)
+    csr = _collective_step(comm, "sparsity pattern") do
+        _union_template(components, rstart, rend, N)
+    end
+    d_nnz, o_nnz = _union_block_nnz(csr)
     _prealloc!(M, MPI.Comm_size(comm), d_nnz, o_nnz) || _pw_set_up(M)
-    return M, rstart, rend
+    return (; csr, buffers=_insertion_buffers(csr.rowptr))
 end
 
-"""Build distributed PETSc A and B for one wavenumber, each rank assembling only
-its owned rows locally from its row-restricted cache (no rank-0 full matrix, no scatter)."""
-function _build_petsc_mats_local(cache, k, N::Integer, comm::MPI.Comm)
+# PETSc and SLEPc own native memory. Release handles on failed setup or
+# solve as well as on successful completion of a single k or a whole sweep.
+function _with_pencil(f, cache, N, comm)
     A = _pw_mat_create(comm)
-    _pw_set_sizes(A, PETSC_DECIDE, PETSC_DECIDE, PetscInt(N), PetscInt(N))
-    _pw_set_from_options(A)
-    rstart, rend = _pw_ownership_range(A)                     # 0-based [rstart,rend)
-    A_rows, B_rows = assemble_rows(cache, Float64(k), rstart, rend)
-    _fill_mat!(A, A_rows, rstart, rend, comm)
+    B = eps = nothing
+    try
+        B = _pw_mat_create(comm)
+        for M in (A, B)
+            _pw_set_sizes(M, PETSC_DECIDE, PETSC_DECIDE, PetscInt(N), PetscInt(N))
+            _pw_set_from_options(M)
+        end
+        rows = _pw_ownership_range(A)
+        rows == _pw_ownership_range(B) || error("PETSc row ownership differs between A and B")
+        isnothing(cache.row_range) || rows == cache.row_range ||
+            throw(ArgumentError("PETSc rows $rows differ from cache rows $(cache.row_range)"))
+        eps = EPSCreate(comm)
+        EPSSetFromOptions(eps)
+        return f(eps, A, B, rows...)
+    finally
+        isnothing(eps) || EPSDestroy(eps)
+        isnothing(B) || _pw_mat_destroy(B)
+        _pw_mat_destroy(A)
+    end
+end
 
-    B = _pw_mat_create(comm)
-    _pw_set_sizes(B, PETSC_DECIDE, PETSC_DECIDE, PetscInt(N), PetscInt(N))
-    _pw_set_from_options(B)
-    rstartB, rendB = _pw_ownership_range(B)
-    (rstartB, rendB) == (rstart, rend) ||                    # same N+comm ⇒ same layout
-        error("PETSc returned different row ownership for A $((rstart, rend)) and " *
-              "B $((rstartB, rendB)) with identical size/comm — cannot assemble the pencil.")
+# All participants must finish a stage or leave it with the same failure
+# before entering the next collective. Only communicate a rank on success.
+# Wrapper exceptions can hold native handles, so broadcast a diagnostic
+# instead of serializing arbitrary exceptions. Keep public input errors
+# and the singular pivot error for legacy eliminated operators.
+function _agree_on_failure(comm, failure, stage)
+    rank = Int(MPI.Comm_rank(comm))
+    source = MPI.Allreduce(isnothing(failure) ? -1 : rank, max, comm)
+    source < 0 && return nothing
+    reported = if rank == source
+        failure isa Union{ArgumentError,SingularException} ? failure :
+            ErrorException("solve: $stage failed on rank $source: $(sprint(showerror, failure))")
+    end
+    throw(MPI.bcast(reported, source, comm))
+end
+
+function _collective_step(f, comm, stage)
+    MPI.Comm_size(comm) == 1 && return f()
+    failure = nothing
+    result = try
+        f()
+    catch err
+        failure = err
+        nothing
+    end
+    _agree_on_failure(comm, failure, stage)
+    return result
+end
+
+function _fill_pencil!(A, B, cache, k, rstart, rend, comm)
+    # Only ranks owning a legacy derived term form its inverse.
+    A_rows, B_rows = _collective_step(comm, "row assembly") do
+        _assemble_csr(cache, k, rstart, rend)
+    end
+    _fill_mat!(A, A_rows, rstart, rend, comm)
     _fill_mat!(B, B_rows, rstart, rend, comm)
-    return A, B
+    return nothing
 end
 
 function _prealloc!(M, nproc::Integer, d_nnz, o_nnz)
     if nproc == 1
         if _PW_HAS_SEQ_PREALLOC
-            _pw_seq_prealloc(M, PetscInt.(d_nnz))
+            _pw_seq_prealloc(M, convert(Vector{PetscInt}, d_nnz))
             return true
         end
     else
         if _PW_HAS_MPI_PREALLOC
-            _pw_mpi_prealloc(M, PetscInt.(d_nnz), PetscInt.(o_nnz))
+            _pw_mpi_prealloc(M, convert(Vector{PetscInt}, d_nnz), convert(Vector{PetscInt}, o_nnz))
             return true
         end
     end
     return false
 end
 
-function _insert_rows!(M, rstart::Integer, local_rowptr, local_colind, local_vals)
-    nrows = length(local_rowptr) - 1
-    for r in 1:nrows
-        k0 = local_rowptr[r] + 1
-        k1 = local_rowptr[r + 1]
-        k1 < k0 && continue                        # empty row
-        row  = PetscInt(rstart + r - 1)            # global 0-based row
-        cols = PetscInt.(local_colind[k0:k1])      # global 0-based columns
-        vs   = PetscScalar.(local_vals[k0:k1])
-        _pw_set_values(M, PetscInt(1), [row], PetscInt(length(cols)), cols, vs, INSERT_VALUES)
+# PetscWrap requires concrete vectors. Reuse one set sized for the longest
+# row, passing the actual count to MatSetValues on every insertion.
+function _insertion_buffers(rowptr)
+    width = maximum(i -> rowptr[i+1] - rowptr[i], 1:length(rowptr)-1; init=0)
+    return (Vector{PetscInt}(undef, 1), Vector{PetscInt}(undef, width),
+            Vector{PetscScalar}(undef, width))
+end
+
+function _insert_rows!(M, rstart::Integer, local_rowptr, local_colind, local_vals,
+                       buffers=_insertion_buffers(local_rowptr))
+    row, cols, vals = buffers
+    for r in 1:length(local_rowptr)-1
+        start = local_rowptr[r] + 1
+        n = local_rowptr[r + 1] - local_rowptr[r]
+        iszero(n) && continue
+        row[1] = rstart + r - 1
+        copyto!(cols, 1, local_colind, start, n)
+        copyto!(vals, 1, local_vals, start, n)
+        _pw_set_values(M, PetscInt(1), row, PetscInt(n), cols, vals, INSERT_VALUES)
     end
     return M
 end
@@ -208,47 +273,55 @@ end
 # Gather eigenpairs to rank 0
 # ------------------------------------------------------------------------------
 
+function _with_vec_array(f, v)
+    data, ref = _pw_vec_get_array(v)
+    try
+        return f(data)
+    finally
+        _pw_vec_restore_array(v, ref)
+    end
+end
+
 function _gather_eigenpairs(eps, A, B, nconv::Integer, N::Integer, comm::MPI.Comm, tol)
     rank = MPI.Comm_rank(comm)
-    rstart, rend = _pw_ownership_range(A)
-    nlocal = rend - rstart
-    counts = Cint.(MPI.Allgather(Int(nlocal), comm))
-
     λ = rank == 0 ? Vector{ComplexF64}(undef, nconv) : ComplexF64[]
     Χ = rank == 0 ? Matrix{ComplexF64}(undef, N, nconv) : zeros(ComplexF64, 0, 0)
+    iszero(nconv) && return λ, Χ
+    rstart, rend = _pw_ownership_range(A)
+    counts = Cint.(MPI.Allgather(Int(rend - rstart), comm))
     kept = 0
 
     vr, vi = _pw_create_vecs(A)
-    Avr = _pw_vec_duplicate(vr)
-    Bvr = _pw_vec_duplicate(vr)
-    for ie in 0:(nconv - 1)
-        vpr, _, _, _ = EPSGetEigenpair(eps, ie, vr, vi)
-        _pw_mat_mult(A, vr, Avr)
-        _pw_mat_mult(B, vr, Bvr)
-        ax, aref = _pw_vec_get_array(Avr)
-        bx, bref = _pw_vec_get_array(Bvr)
-        norms = _mode_residual_norms(vpr, ax, bx)
-        _pw_vec_restore_array(Avr, aref)
-        _pw_vec_restore_array(Bvr, bref)
-        _is_finite_mode(vpr, MPI.Allreduce(norms, max, comm), tol) || continue
+    Avr = Bvr = nothing
+    try
+        Avr = _pw_vec_duplicate(vr)
+        Bvr = _pw_vec_duplicate(vr)
+        for ie in 0:(nconv - 1)
+            vpr, _, _, _ = EPSGetEigenpair(eps, ie, vr, vi)
+            _pw_mat_mult(A, vr, Avr)
+            _pw_mat_mult(B, vr, Bvr)
+            norms = _with_vec_array(Avr) do ax
+                _with_vec_array(Bvr) do bx
+                    _mode_residual_norms(vpr, ax, bx)
+                end
+            end
+            _is_finite_mode(vpr, MPI.Allreduce(norms, max, comm), tol) || continue
 
-        kept += 1
-        arr, ref = _pw_vec_get_array(vr)
-        sendbuf = Vector{ComplexF64}(arr)
-        _pw_vec_restore_array(vr, ref)
-        if rank == 0
-            recvbuf = Vector{ComplexF64}(undef, N)
-            MPI.Gatherv!(sendbuf, MPI.VBuffer(recvbuf, counts), 0, comm)
-            λ[kept] = ComplexF64(vpr)
-            Χ[:, kept] = recvbuf
-        else
-            MPI.Gatherv!(sendbuf, nothing, 0, comm)
+            kept += 1
+            # Blocking gather reads PETSc storage before restore and writes
+            # directly into the final column of the result matrix.
+            recv = rank == 0 ? MPI.VBuffer(view(Χ, :, kept), counts) : nothing
+            _with_vec_array(vr) do data
+                MPI.Gatherv!(convert(Vector{ComplexF64}, data), recv, 0, comm)
+            end
+            rank == 0 && (λ[kept] = ComplexF64(vpr))
         end
+    finally
+        isnothing(Avr) || _pw_vec_destroy(Avr)
+        isnothing(Bvr) || _pw_vec_destroy(Bvr)
+        _pw_vec_destroy(vr)
+        _pw_vec_destroy(vi)
     end
-    _pw_vec_destroy(Avr)
-    _pw_vec_destroy(Bvr)
-    _pw_vec_destroy(vr)
-    _pw_vec_destroy(vi)
     if rank == 0 && kept < nconv
         return λ[1:kept], Χ[:, 1:kept]
     end
@@ -260,7 +333,7 @@ end
 # ------------------------------------------------------------------------------
 
 """
-    _run_sigma_schedule(eps, A, B, N, comm; which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
+    _run_sigma_schedule(eps, A, B, N, comm; nev, which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
         -> SolverResults
 
 Solve using a caller-owned, configured `eps` and assembled `A`, `B`.
@@ -268,7 +341,7 @@ Reset the operators before each target to invalidate previous eigenpairs.
 Rank 0 broadcasts the stop flag before the next collective solve.
 """
 function _run_sigma_schedule(eps, A, B, N::Integer, comm::MPI.Comm;
-                             which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
+                             nev, which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
     rank = MPI.Comm_rank(comm)
     t0 = MPI.Wtime()
     schedule = which === :LM ? _sigma_schedule(sigma_0, n_tries, Δσ₀, incre) : [0.0]
@@ -278,40 +351,77 @@ function _run_sigma_schedule(eps, A, B, N::Integer, comm::MPI.Comm;
     best_Χ = rank == 0 ? zeros(ComplexF64, N, 0) : zeros(ComplexF64, 0, 0)
     final_shift = first(schedule)
 
-    for σ in schedule
+    # The wrappers turn native failures into untyped assertions. Avoid a
+    # singular retry when a residual-checked eigenvalue already identifies
+    # the pole. Never suppress an unknown native failure or the initial solve.
+    singular = falses(length(schedule))
+    attempt = 1
+    while attempt <= length(schedule)
+        σ = schedule[attempt]
         # EPSSetOperators resets the solved state even when A and B are unchanged.
         EPSSetOperators(eps, A, B)
         which === :LM && EPSSetTarget(eps, PetscScalar(σ))
-        EPSSolve(eps)
-        nconv = EPSGetConverged(eps)
+        nconv = _collective_step(comm, "EPSSolve at shift $σ") do
+            EPSSolve(eps)
+            EPSGetConverged(eps)
+        end
         λ, Χ = _gather_eigenpairs(eps, A, B, nconv, N, comm, tol)
 
-        stop = false
+        next_attempt = attempt + 1
         if rank == 0
             push!(hist.attempts, σ)
             if !isempty(λ)
-                # SLEPc already orders extremal modes using the requested criterion.
-                λf, Χf = which === :LM ? sort_eigenvalues!(λ, Χ, :nearest; σ=σ) : (λ, Χ)
+                # History records what each shifted solve targeted. Rank the
+                # returned eigenpairs against the original request throughout.
+                lead = which === :LM ? argmin(x -> _target_distance_key(x, σ), λ) : first(λ)
                 push!(hist.converged, true)
-                push!(hist.eigenvalues, λf[1])
+                push!(hist.eigenvalues, lead)
                 push!(hist.errors, "")
-                best_λ = λf
-                best_Χ = Χf
-                final_shift = σ
-                if λ_prev !== nothing && abs(λf[1] - λ_prev) < ϵ
-                    stop = true
+                if which === :LM
+                    for j in next_attempt:length(schedule)
+                        singular[j] && continue
+                        singular[j] = any(x -> BiGSTARS._at_shift(x, schedule[j], tol, σ), λ)
+                    end
+                    distance = x -> _target_distance_key(x, sigma_0)
+                    ordered = issorted(λ; by=distance)
+                    perm = ordered ? eachindex(λ) : sortperm(λ; by=distance)
+                    candidate = ordered ? λ : λ[perm]
+                    if _prefer_target_batch(candidate, best_λ, sigma_0, nev, tol)
+                        best_λ = candidate
+                        best_Χ = ordered ? Χ : Χ[:, perm]
+                        final_shift = σ
+                    end
+                else
+                    # SLEPc already ordered the single extremal solve.
+                    best_λ, best_Χ = λ, Χ
                 end
-                λ_prev = λf[1]
-                verbose && @printf("  ✓ σ=%.6f  λ₁=%.6f%+.6fi\n", σ, real(λf[1]), imag(λf[1]))
+                # After a failed initial solve, search both directions
+                # before accepting agreement between neighboring retries.
+                if λ_prev !== nothing && (first(hist.converged) || attempt > n_tries + 1) &&
+                        BiGSTARS._stable_leads(lead, λ_prev, ϵ)
+                    next_attempt = length(schedule) + 1
+                end
+                λ_prev = lead
+                verbose && @printf("  ✓ σ=%.6f  λ₁=%.6f%+.6fi\n", σ, real(lead), imag(lead))
             else
+                λ_prev = nothing
                 push!(hist.converged, false)
                 push!(hist.eigenvalues, NaN + 0im)
                 push!(hist.errors, nconv == 0 ? "no convergence" : "no finite eigenpair passed the residual check")
                 verbose && @printf("  ✗ σ=%.6f  no convergence\n", σ)
             end
+            while next_attempt <= length(schedule) && singular[next_attempt]
+                skipped = schedule[next_attempt]
+                push!(hist.attempts, skipped)
+                push!(hist.converged, false)
+                push!(hist.eigenvalues, NaN + 0im)
+                push!(hist.errors, "skipped singular shift at a previously converged eigenvalue")
+                verbose && @printf("  Skipped singular retry at σ=%.6f\n", skipped)
+                next_attempt += 1
+            end
         end
-        stop = MPI.bcast(stop, 0, comm)
-        stop && break
+        # One collective covers stopping, skipping and continuing for all ranks.
+        attempt = MPI.bcast(next_attempt, 0, comm)
     end
 
     solve_time = MPI.Wtime() - t0
@@ -326,20 +436,12 @@ function _run_sigma_schedule(eps, A, B, N::Integer, comm::MPI.Comm;
     end
 end
 
-"""Non-reuse path (default): build per-k `A`,`B`, create a fresh `eps`, run the σ schedule,
-tear everything down. Behavior matches the prior per-k solve."""
-function _solve_one_adaptive(cache, k, N::Integer, comm::MPI.Comm;
-                             which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
-    A, B = _build_petsc_mats_local(cache, k, N, comm)
-    eps = EPSCreate(comm)
-    EPSSetFromOptions(eps)
-    r = _run_sigma_schedule(eps, A, B, N, comm;
-                            which=which, tol=tol, sigma_0=sigma_0, n_tries=n_tries, Δσ₀=Δσ₀, incre=incre, ϵ=ϵ,
-                            verbose=verbose)
-    EPSDestroy(eps)
-    _pw_mat_destroy(A)
-    _pw_mat_destroy(B)
-    return r
+"""Build and release one PETSc pencil per wavenumber."""
+function _solve_one_adaptive(cache, k, N::Integer, comm::MPI.Comm; kwargs...)
+    return _with_pencil(cache, N, comm) do eps, A, B, rstart, rend
+        _fill_pencil!(A, B, cache, k, rstart, rend, comm)
+        _run_sigma_schedule(eps, A, B, N, comm; kwargs...)
+    end
 end
 
 """Reuse path: preallocate `A`,`B` ONCE for the union pattern and create one `eps`, then per
@@ -347,56 +449,109 @@ wavenumber in `ks` refill values in place and run the σ schedule on the same ob
 `-st_pc_factor_reuse_ordering` MUMPS reuses the LU ordering across wavenumbers. Returns one
 `SolverResults` per entry of `ks` (in order). Requires `isempty(cache.derived_caches)` —
 enforced by the `reuse_factorization` guard in `solve`."""
-function _solve_group_reused(cache, ks, N::Integer, comm::MPI.Comm;
-                             which, tol, sigma_0, n_tries, Δσ₀, incre, ϵ, verbose)
-    A, rstart, rend = _create_union_mat(cache.A_components, N, comm)
-    B, rstartB, rendB = _create_union_mat(cache.B_components, N, comm)
-    (rstartB, rendB) == (rstart, rend) ||
-        error("PETSc returned different row ownership for A $((rstart, rend)) and " *
-              "B $((rstartB, rendB)) — cannot assemble the pencil.")
-    # Refill the same sparse storage at each k so INSERT_VALUES clears vanished entries.
-    tmplA = _union_template(cache.A_components, rstart, rend, N)
-    tmplB = _union_template(cache.B_components, rstart, rend, N)
-    eps = EPSCreate(comm)
-    EPSSetFromOptions(eps)
-
-    out = SolverResults[]
-    for k in ks
-        A_rows, B_rows = assemble_rows(cache, Float64(k), rstart, rend)
-        _refill_mat!(A, _fill_union_values!(tmplA, A_rows), rstart, rend)
-        _refill_mat!(B, _fill_union_values!(tmplB, B_rows), rstart, rend)
-        push!(out, _run_sigma_schedule(eps, A, B, N, comm;
-                                       which=which, tol=tol, sigma_0=sigma_0, n_tries=n_tries, Δσ₀=Δσ₀,
-                                       incre=incre, ϵ=ϵ, verbose=verbose))
+function _solve_group_reused(cache, ks, N::Integer, comm::MPI.Comm; kwargs...)
+    isempty(ks) && return SolverResults[]
+    return _with_pencil(cache, N, comm) do eps, A, B, rstart, rend
+        workA = _prepare_union!(A, cache.A_components, rstart, rend, N, comm)
+        workB = _prepare_union!(B, cache.B_components, rstart, rend, N, comm)
+        out = Vector{SolverResults}(undef, length(ks))
+        for (i, k) in enumerate(ks)
+            k_vals = BiGSTARS._k_values(cache, k)
+            _refill_mat!(A, workA, cache.A_components, k_vals, comm)
+            _refill_mat!(B, workB, cache.B_components, k_vals, comm)
+            out[i] = _run_sigma_schedule(eps, A, B, N, comm; kwargs...)
+        end
+        return out
     end
-
-    EPSDestroy(eps)
-    _pw_mat_destroy(A)
-    _pw_mat_destroy(B)
-    return out
 end
 
 # ------------------------------------------------------------------------------
 # Public solve methods + SLEPc init
 # ------------------------------------------------------------------------------
 
-function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache,
-                        k_values::AbstractVector;
-                        sigma_0::Real, nev::Integer=1, which::Symbol=:LM,
-                        tol::Real=1e-10, maxiter::Integer=300, ncv::Integer=0,
-                        mat_solver::Symbol=:mumps, eps_type::Symbol=:krylovschur,
-                        n_tries::Integer=8, Δσ₀::Real=0.2, incre::Real=1.2, ϵ::Real=1e-5,
-                        ngroups::Integer=1, manage_init::Bool=true,
-                        reuse_factorization::Bool=false, verbose::Bool=false)
-    opts = _eps_options(; nev=Int(nev), which=which, tol=Float64(tol),
-                        maxiter=Int(maxiter), ncv=Int(ncv),
-                        mat_solver=String(mat_solver), eps_type=String(eps_type),
-                        reuse_factorization=reuse_factorization)
+function _check_option(name, value, expected)
+    value isa expected || throw(ArgumentError(
+        "solve: expected $expected for $name, got $(typeof(value))"))
+end
 
+function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache, k_values;
+                        sigma_0=nothing, nev=1, which=:LM,
+                        tol=1e-10, maxiter=300, ncv=0,
+                        mat_solver=:mumps, eps_type=:krylovschur,
+                        n_tries=8, Δσ₀=0.2, incre=1.2, ϵ=nothing,
+                        ngroups=1, manage_init=true,
+                        reuse_factorization=false, verbose=false, kwargs...)
     # MPI.jl populates COMM_WORLD only through its own MPI.Init(); the C-level
     # MPI_Init PETSc runs inside SlepcInitialize does NOT. Init MPI.jl first, then
     # let PETSc reuse the already-initialized MPI.
-    MPI.Initialized() || MPI.Init()
+    _ensure_mpi_initialized()
+    world = MPI.COMM_WORLD
+    P = MPI.Comm_size(world)
+    wrank = MPI.Comm_rank(world)
+    # A rank with invalid input or incompatible local rows must notify its
+    # peers before they enter PETSc initialization or split the communicator.
+    ks, options, opts, group_size = _collective_step(world, "input validation") do
+        # Dispatch and keyword assertions happen before a rank can join
+        # this collective. Validate even missing and unknown options here.
+        isempty(kwargs) || throw(ArgumentError("Unknown solve options: $(keys(kwargs))"))
+        _check_option(:k_values, k_values, AbstractVector)
+        for (name, value) in pairs((; sigma_0, tol, Δσ₀, incre))
+            _check_option(name, value, Real)
+            isfinite(Float64(value)) || throw(ArgumentError("$name must be finite"))
+        end
+        if !isnothing(ϵ)
+            _check_option(:ϵ, ϵ, Real)
+            isfinite(Float64(ϵ)) && ϵ >= 0 ||
+                throw(ArgumentError("ϵ must be finite and nonnegative"))
+        end
+        for (name, value) in pairs((; nev, maxiter, ncv, n_tries, ngroups))
+            _check_option(name, value, Integer)
+        end
+        for (name, value) in pairs((; which, mat_solver, eps_type))
+            _check_option(name, value, Symbol)
+        end
+        for (name, value) in pairs((; manage_init, reuse_factorization, verbose))
+            _check_option(name, value, Bool)
+        end
+        n_tries >= 0 || throw(ArgumentError("n_tries must be nonnegative"))
+        maxiter > 0 || throw(ArgumentError("maxiter must be positive"))
+        ncv == 0 || ncv >= nev || throw(ArgumentError("ncv must be zero or at least nev"))
+        (1 ≤ ngroups ≤ P) ||
+            error("solve: ngroups=$(ngroups) must be in 1:$(P) (number of MPI ranks)")
+        (P % ngroups == 0) ||
+            error("solve: nprocs=$(P) is not divisible by ngroups=$(ngroups)")
+        psize = P ÷ ngroups
+        expected = _petsc_ownership(cache.N_total, psize, wrank % psize)
+        isnothing(cache.row_range) || cache.row_range == expected ||
+            throw(ArgumentError("Cache row ownership differs from the requested MPI split. " *
+                                "Use the same ngroups in discretize_distributed and solve."))
+        if reuse_factorization && !isempty(cache.derived_caches)
+            error("solve: reuse_factorization=true is not supported for caches with derived-variable " *
+                  "terms (non-empty derived_caches, i.e. discretize(...; augment_derived=false) with " *
+                  "@derive vars) — their dense H(k) block is not in the union preallocation. " *
+                  "Use augment_derived=true (the default) or reuse_factorization=false.")
+        end
+        values = BiGSTARS._sweep_wavenumbers(cache, k_values)
+        settings = (; nev=Int(nev), which, tol=Float64(tol), sigma_0=Float64(sigma_0),
+                    n_tries=Int(n_tries), Δσ₀=Float64(Δσ₀), incre=Float64(incre),
+                    ϵ=isnothing(ϵ) ? nothing : Float64(ϵ))
+        settings.nev > 0 || throw(ArgumentError("nev must be positive"))
+        flags = _eps_options(; nev=settings.nev, which, tol=settings.tol,
+                             maxiter=Int(maxiter), ncv=Int(ncv),
+                             mat_solver=String(mat_solver), eps_type=String(eps_type),
+                             reuse_factorization)
+        return values, settings, flags, psize
+    end
+    # Individually valid arguments can still send ranks into different
+    # collectives or combine rows evaluated at different k. Compare the
+    # normalized sweep once, before creating any PETSc objects.
+    if P > 1
+        config = (cache.N_total, group_size, ks, options, opts, manage_init)
+        reference = MPI.bcast(config, 0, world)
+        MPI.Allreduce(Int(config != reference), max, world) == 0 ||
+            throw(ArgumentError("All MPI ranks must agree on the problem size, wavenumbers, " *
+                                "group count and solver settings."))
+    end
     if manage_init
         if !_SLEPC_INITED[]
             # SlepcInitialize is *documented* to call PetscInitialize, but with some
@@ -418,66 +573,47 @@ function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache,
     end
     _assert_complex_scalars()
 
-    if reuse_factorization && !isempty(cache.derived_caches)
-        error("solve: reuse_factorization=true is not supported for caches with derived-variable " *
-              "terms (non-empty derived_caches, i.e. discretize(...; augment_derived=false) with " *
-              "@derive vars) — their dense H(k) block is not in the union preallocation. " *
-              "Use augment_derived=true (the default) or reuse_factorization=false.")
-    end
-
-    world = MPI.COMM_WORLD
-    P = MPI.Comm_size(world)
-    wrank = MPI.Comm_rank(world)
-    # Validate identically on every rank (pre-split, so a bad ngroups errors
-    # collectively — no deadlock).
-    (1 ≤ ngroups ≤ P) ||
-        error("solve: ngroups=$(ngroups) must be in 1:$(P) (number of MPI ranks)")
-    (P % ngroups == 0) ||
-        error("solve: nprocs=$(P) is not divisible by ngroups=$(ngroups)")
-
-    nk = length(k_values)
-    # Full-length result vector; non-(global-root) ranks return empty markers.
-    results = SolverResults[
+    nk = length(ks)
+    # Only non-root ranks need empty markers. Every root result is replaced
+    # by a solved eigenpair or an explicit convergence failure.
+    results = wrank == 0 ? Vector{SolverResults}(undef, nk) : SolverResults[
         SolverResults(ComplexF64[], zeros(ComplexF64, 0, 0), false, :Slepc,
                       Float64(sigma_0), 0, 0.0, ConvergenceHistory()) for _ in 1:nk]
 
-    # Form groups. ngroups==1 keeps COMM_WORLD verbatim (the v4.0.0 path).
-    if ngroups == 1
-        group_comm = world; group_id = 0; psize = P
-    else
-        psize = P ÷ ngroups
-        group_id = wrank ÷ psize
-        group_comm = MPI.Comm_split(world, group_id, wrank)
-    end
+    group_id = wrank ÷ group_size
+    group_comm = ngroups == 1 ? world : MPI.Comm_split(world, group_id, wrank)
     grank = MPI.Comm_rank(group_comm)
-
-    # Each group solves its round-robin subset, sequentially, distributed on group_comm.
     local_pairs = Tuple{Int,SolverResults}[]
     idxs = _group_indices(nk, ngroups, group_id)
-    N = cache.N_total                              # replicated; no assemble-on-root, no bcast
-    if reuse_factorization
-        verbose && grank == 0 &&
-            println("solve: group $(group_id)  reuse_factorization  $(length(idxs)) k-values  N=$(N)")
-        rs = _solve_group_reused(cache, [Float64(k_values[i]) for i in idxs], N, group_comm;
-                        which=which, tol=tol, sigma_0=Float64(sigma_0), n_tries=Int(n_tries),
-                        Δσ₀=Float64(Δσ₀), incre=Float64(incre), ϵ=Float64(ϵ),
-                        verbose=verbose)
-        if grank == 0
-            for (j, i) in enumerate(idxs)
-                push!(local_pairs, (i, rs[j]))
+    N = cache.N_total
+    failure = nothing
+    try
+        if reuse_factorization
+            verbose && grank == 0 &&
+                println("solve: group $(group_id)  reuse_factorization  $(length(idxs)) k-values  N=$(N)")
+            rs = _solve_group_reused(cache, view(ks, idxs), N, group_comm; options..., verbose)
+            if grank == 0
+                for (j, i) in enumerate(idxs)
+                    push!(local_pairs, (i, rs[j]))
+                end
+            end
+        else
+            for i in idxs
+                verbose && grank == 0 &&
+                    println("solve: group $(group_id)  k=$(ks[i])  N=$(N)  σ₀=$(sigma_0)  nev=$(nev)")
+                r = _solve_one_adaptive(cache, ks[i], N, group_comm; options..., verbose)
+                grank == 0 && push!(local_pairs, (i, r))
             end
         end
-    else
-        for i in idxs
-            verbose && grank == 0 &&
-                println("solve: group $(group_id)  k=$(k_values[i])  N=$(N)  σ₀=$(sigma_0)  nev=$(nev)")
-            r = _solve_one_adaptive(cache, Float64(k_values[i]), N, group_comm;
-                            which=which, tol=tol, sigma_0=Float64(sigma_0), n_tries=Int(n_tries),
-                            Δσ₀=Float64(Δσ₀), incre=Float64(incre), ϵ=Float64(ϵ),
-                            verbose=verbose)
-            grank == 0 && push!(local_pairs, (i, r))
-        end
+    catch err
+        ngroups == 1 && rethrow()
+        failure = err
+    finally
+        ngroups > 1 && MPI.free(group_comm)
     end
+    # This collective runs once per sweep, including groups with no work.
+    # No result send or receive may start when another group failed.
+    ngroups > 1 && _agree_on_failure(world, failure, "wavenumber group $group_id")
 
     # Collect group-root results to global rank 0 (point-to-point over WORLD).
     if ngroups == 1
@@ -491,7 +627,7 @@ function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache,
                 results[i] = r
             end
             for g in 1:(ngroups - 1)                   # the other groups' roots
-                pairs, _ = MPI.recv(g * psize, TAG, world)
+                pairs, _ = MPI.recv(g * group_size, TAG, world)
                 for (i, r) in pairs
                     results[i] = r
                 end
@@ -505,33 +641,38 @@ function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache,
 end
 
 """Single-problem overload (no wavenumber sweep)."""
-function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache; sigma_0::Real, kwargs...)
-    return BiGSTARS.solve(cache, [0.0]; sigma_0=sigma_0, kwargs...)
+function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache; kwargs...)
+    return BiGSTARS.solve(cache, [0.0]; kwargs...)
 end
 
-function BiGSTARS.discretize_distributed(prob; ngroups::Integer=1,
-                                         augment_derived::Bool=true, kwargs...)
-    MPI.Initialized() || MPI.Init()
+function BiGSTARS.discretize_distributed(prob; ngroups=1, augment_derived=true, kwargs...)
+    _ensure_mpi_initialized()
     world = MPI.COMM_WORLD
-    P = MPI.Comm_size(world); wrank = MPI.Comm_rank(world)
-    (1 ≤ ngroups ≤ P) || error("discretize_distributed: ngroups=$(ngroups) must be in 1:$(P)")
-    (P % ngroups == 0) || error("discretize_distributed: nprocs=$(P) not divisible by ngroups=$(ngroups)")
-
-    psize = P ÷ ngroups
-    grank = wrank % psize                                 # rank within its group (deterministic)
-
-    # Owned rows via PETSc's deterministic PETSC_DECIDE split (pure formula). N_total is the
-    # post-augmentation size, computed WITHOUT a build so the split is known before discretize
-    # runs. solve's per-group build Mat uses the same split; assemble_rows asserts the resulting
-    # range matches the cache's row_range.
-    N_total = _discretize_n_total(prob; augment_derived=augment_derived)
-    rstart, rend = _petsc_ownership(N_total, psize, grank)
-
-    # Distributed assembly: each rank builds ONLY its owned rows — no full operator is ever
-    # materialized (peak build memory and build time drop ~1/psize). The returned cache already
-    # has row_range set, so it plugs straight into assemble_rows.
-    return BiGSTARS.discretize(prob; augment_derived=augment_derived,
-                               row_range=(rstart, rend), kwargs...)
+    P = MPI.Comm_size(world)
+    wrank = MPI.Comm_rank(world)
+    # A conversion or operator build can fail only on the ranks owning
+    # the affected equation. No rank may enter solve with a partial cache.
+    cache = _collective_step(world, "distributed discretization") do
+        # Keyword type assertions in the signature would throw on a
+        # single rank before it could participate in the failure check.
+        ngroups isa Integer && 1 ≤ ngroups ≤ P && P % ngroups == 0 ||
+            throw(ArgumentError("discretize_distributed: ngroups=$ngroups must divide $P MPI ranks"))
+        augment_derived isa Bool ||
+            throw(ArgumentError("discretize_distributed: augment_derived must be a Bool"))
+        haskey(kwargs, :row_range) && throw(ArgumentError(
+            "discretize_distributed assigns row_range using the MPI group layout"))
+        psize = P ÷ ngroups
+        N_total = _discretize_n_total(prob; augment_derived)
+        rows = _petsc_ownership(N_total, psize, wrank % psize)
+        BiGSTARS.discretize(prob; augment_derived, row_range=rows, kwargs...)
+    end
+    if P > 1
+        config = (cache.N_total, cache.N_per_var, ngroups, augment_derived, cache.reconstruct_memo.coeff_tol)
+        reference = MPI.bcast(config, 0, world)
+        MPI.Allreduce(Int(config != reference), max, world) == 0 ||
+            throw(ArgumentError("All ranks must agree on the problem size and discretization settings"))
+    end
+    return cache
 end
 
 end # module

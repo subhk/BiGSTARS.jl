@@ -9,8 +9,11 @@
     into sparse generalized eigenvalue matrices for rotating, stratified, and geophysical flows.
   </p>
   <div class="bigstars-actions">
-    <a class="bigstars-button primary" href="equation_dsl.html">Start with the DSL</a>
-    <a class="bigstars-button secondary" href="literated/Eady.html">Open an example</a>
+```
+
+[Start with the DSL](equation_dsl.md) [Open an example](literated/Eady.md)
+
+```@raw html
   </div>
 </div>
 ```
@@ -39,7 +42,12 @@ Bi-global analysis bridges the gap between 1D stability tools (often too idealiz
   </div>
   <div class="bigstars-card">
     <strong>Distributed solves</strong>
-    <p>Spread each eigenproblem across MPI ranks with SLEPc/PETSc through <code>solve</code>. See <a href="mpi.html">Distributed (MPI)</a>.</p>
+```
+
+Spread each eigenproblem across MPI ranks with SLEPc/PETSc through `solve`.
+See [Distributed (MPI)](mpi.md).
+
+```@raw html
   </div>
 </div>
 ```
@@ -48,29 +56,28 @@ Bi-global analysis bridges the gap between 1D stability tools (often too idealiz
 
 ```@raw html
 <div class="bigstars-path">
-  <div class="bigstars-step">
-    <a href="equation_dsl.html">Equation DSL</a>
-    <p>Define domains, variables, equations, boundary conditions, and derived variables.</p>
-  </div>
-  <div class="bigstars-step">
-    <a href="method.html">Eigenvalue Solver</a>
-    <p>Choose a solver, shift, tolerance, and number of eigenvalues.</p>
-  </div>
-  <div class="bigstars-step">
-    <a href="visualization.html">Post-processing</a>
-    <p>Reconstruct fields from eigenvectors and convert them to physical space.</p>
-  </div>
-  <div class="bigstars-step">
-    <a href="literated/Eady.html">Examples</a>
-    <p>Compare your workflow with complete Eady, Stone, and rotating RBC examples.</p>
-  </div>
+```
+
+1. [Equation DSL](equation_dsl.md)
+   Define domains, variables, equations, boundary conditions, and derived variables.
+2. [Eigenvalue Solver](method.md)
+   Choose a solver, shift, tolerance, and number of eigenvalues.
+3. [Post-processing](visualization.md)
+   Reconstruct fields from eigenvectors and convert them to physical space.
+4. [Examples](literated/Eady.md)
+   Compare your workflow with complete Eady, Stone, and rotating RBC examples.
+
+```@raw html
 </div>
 ```
 
 ## Quick Start
 
+Use the [MPI setup instructions](mpi.md) to run this Eady example.
+
 ```julia
-using BiGSTARS
+using BiGSTARS, MPI
+import PetscWrap, SlepcWrap
 
 # Define the domain
 domain = Domain(
@@ -86,22 +93,22 @@ prob = EVP(domain, variables=[:psi], eigenvalue=:sigma)
 Z = gridpoints(domain, :z)
 prob[:U] = Z .- 0.5
 prob[:E] = 1e-12
+prob[:dBdy] = -1.0
 
 # Define operators and equations
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + dz(dz(A))
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) - E * Lap(Lap(psi))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + dz(dz(A))
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) + E * LapH(Lap(psi))
 
 # Boundary conditions
-@bc left(psi) = 0
-@bc right(psi) = 0
+@bc left(sigma * dz(psi) + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
+@bc right(sigma * dz(psi) + U * dx(dz(psi)) + dBdy * dx(psi)) = 0
 
 # Discretize once, solve over wavenumbers
 cache = discretize(prob)
-k_values = range(0.1, 5.0, length=50)
-results = solve(cache, k_values; sigma_0=0.02, nev=1)
-
-# For problems without wavenumber direction:
-results = solve(cache; sigma_0=0.02)
+k_values = [0.1, 0.2]
+# The growing modes that are uniform in y have rates near 0.029 and 0.057.
+results = solve(cache, k_values; sigma_0=0.04, nev=1)
 ```
 
 For domains with more than one `FourierTransformed()` direction, assemble with named wavenumbers:
@@ -113,6 +120,10 @@ domain = Domain(
     z = Chebyshev(40, [0, 1])
 )
 
+prob = EVP(domain, variables=[:u], eigenvalue=:sigma)
+@equation sigma*u = dx(dx(u)) + dy(dy(u)) + dz(dz(u))
+@bc left(u) = 0
+@bc right(u) = 0
 cache = discretize(prob)
 A, B = assemble(cache; k_x=1.0, k_y=0.5)
 ```

@@ -66,7 +66,7 @@
 # ```math
 # \begin{align}
 #     [\psi^\text{qg}, q^\text{qg}] = \mathfrak{R}\big([\widetilde{\psi}^\text{qg},
-#   \widetilde{q}^\text{qg}] \big)(y, z) e^{i kx-\sigma t},
+#   \widetilde{q}^\text{qg}] \big)(y, z) e^{i kx+\sigma t},
 # \end{align}
 # ```
 # where $\widetilde{\psi}^\text{qg}$, $\widetilde{q}^\text{qg}$ are the eigenfunctions
@@ -74,7 +74,7 @@
 # In terms of streamfunction $\psi^\text{qg}$,
 # ```math
 # \begin{align}
-#     [(\sigma + i k U) - \text{E}] \mathscr{L}\widetilde{\psi}^\text{qg}
+#     [\sigma + i k U - \text{E} \mathcal{D}_h^2] \mathscr{L}\widetilde{\psi}^\text{qg}
 #   + i k \partial_y Q^\text{qg} \widetilde{\psi}^\text{qg} &= 0, \,\,\,\,\  \text{for} \,\, 0 < z <1,
 # \\
 #     (\sigma + i k U_{-})\partial_z \widetilde{\psi}^\text{qg}_{-}
@@ -129,8 +129,8 @@ H  = 1.0
 Ri = 1.0
 
 prob[:U]    = Z .- 0.5 * H     # along-front velocity: U(z) = z - 1/2
-prob[:Ri]   = Ri               # Richardson number
-prob[:E]    = 1e-12            # Ekman number (hyperviscosity)
+prob[:invRi] = inv(Ri)         # inverse Richardson number
+prob[:E]    = 1e-12            # horizontal PV diffusivity
 prob[:dBdy] = -ones(length(Z)) # dB/dy = -1 for Eady basic state
 
 # Background PV gradient (zero for the Eady problem)
@@ -139,11 +139,12 @@ prob[:dQdy] = zeros(length(Z))
 # ## 4. Substitutions
 # QG PV operator: Lap = dx² + dy² + (1/Ri)*dz²
 # For Eady with constant N² = Ri: Lap(A) = dx(dx(A)) + dy(dy(A)) + (1/Ri)*dz(dz(A))
-@substitution Lap(A) = dx(dx(A)) + dy(dy(A)) + Ri * dz(dz(A))
+@substitution LapH(A) = dx(dx(A)) + dy(dy(A))
+@substitution Lap(A) = LapH(A) + invRi * dz(dz(A))
 
 # ## 5. Governing equation (interior QG PV)
-#   sigma * Lap(psi) = U * dx(Lap(psi)) + dQdy * dx(psi) - E * Lap(Lap(psi))
-@equation sigma * Lap(psi) = U * dx(Lap(psi)) + dQdy * dx(psi) - E * Lap(Lap(psi))
+# Horizontal diffusion keeps the vertical problem second order, with one BC per lid.
+@equation sigma * Lap(psi) = -U * dx(Lap(psi)) - dQdy * dx(psi) + E * LapH(Lap(psi))
 
 # ## 6. Boundary conditions
 # Eady BCs: linearized buoyancy equation at z=0 and z=1
@@ -156,39 +157,46 @@ prob[:dQdy] = zeros(length(Z))
 # ## 7. Discretize
 cache = discretize(prob)
 
-# ## 8. Solve over wavenumbers with adaptive shift
+# ## 8. Find the growing mode that is uniform in y
 function solve_eady(cache, k_values, Ri)
-    ## Target the unstable branch near the positive growth-rate estimate.
-    results = solve(cache, collect(Float64.(k_values)); sigma_0=0.02, nev=1, which=:LM)
+    ## :LM selects modes near the shift. Use the long-wave growth scale
+    ## at small k, then a shift near the middle of the unstable band.
+    results = map(k_values) do k
+        target = min(0.25 * abs(k), 0.21 / sqrt(Ri))
+        only(solve(cache, [k]; sigma_0=target, nev=4, which=:LM, n_tries=0))
+    end
 
-    ## Only rank 0 has populated results.
+    ## Finish every collective solve before inspecting the results on rank 0.
     MPI.Comm_rank(MPI.COMM_WORLD) == 0 || return Float64[]
-
-    growth_rates = [r.converged && !isempty(r.eigenvalues) ?
-                    maximum(real, r.eigenvalues) : NaN for r in results]
-
-    ## Results
-    valid_idx = findall(!isnan, growth_rates)
-    if !isempty(valid_idx)
-        idx_max = valid_idx[argmax(growth_rates[valid_idx])]
-        @printf "Most unstable wavenumber: k = %.3f\n" k_values[idx_max]
-        @printf "Maximum growth rate: sigma = %.6f\n" growth_rates[idx_max]
-    else
-        println("No wavenumber converged.")
-    end
-
-    ## Compare with analytical Eady solution
+    nz = cache.domain.coords[:z].N
+    ny = cache.domain.coords[:y].N
+    growth_rates = Float64[]
     println("\nComparison with Eady (1949) analytical solution:")
-    for (idx, k_test) in enumerate(k_values)
-        mu = k_test * sqrt(Ri)
-        arg1 = coth(0.5mu) - 0.5mu
-        arg2 = 0.5mu - tanh(0.5mu)
-        sigma_theory = arg1 * arg2 > 0 ? (1.0 / sqrt(Ri)) * sqrt(arg1 * arg2) : 0.0
-        @printf "  k=%.1f: numerical=%.6f, analytical=%.6f\n" k_test growth_rates[idx] sigma_theory
+    for (k, r) in zip(k_values, results)
+        r.converged || error("No converged Eady mode at k=$k")
+        ## The first Fourier column is the zero mode. Among modes on
+        ## this branch, select the one with the largest real part.
+        uniform = filter(eachindex(r.eigenvalues)) do j
+            field = reshape(view(r.eigenvectors, :, j), nz, ny)
+            sum(abs2, view(field, :, 1)) >= (1 - 1e-6) * sum(abs2, field)
+        end
+        isempty(uniform) && error("No y-uniform Eady mode at k=$k")
+        growth = maximum(real, view(r.eigenvalues, uniform))
+        push!(growth_rates, growth)
+
+        mu = abs(k) * sqrt(Ri) / 2
+        theory = sqrt(max(0.0, (coth(mu) - mu) * (mu - tanh(mu)) / Ri))
+        @printf "  k=%.1f: numerical=%.6f, analytical=%.6f\n" k growth theory
+        isapprox(growth, theory; atol=1e-5) || error("Eady growth rate disagrees at k=$k")
     end
 
+    if !isempty(growth_rates)
+        idx = argmax(growth_rates)
+        @printf "Most unstable sampled wavenumber: k = %.3f\n" k_values[idx]
+        @printf "Maximum growth rate: sigma = %.6f\n" growth_rates[idx]
+    end
     return growth_rates
 end
 
-k_values = [0.1]
+k_values = [0.1, 1.0, 1.6]
 growth_rates = solve_eady(cache, k_values, Ri)

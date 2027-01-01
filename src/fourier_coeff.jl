@@ -19,13 +19,19 @@ Wavenumbers: m = fftfreq(N, N) = [0, 1, ..., N/2-1, -N/2, -N/2+1, ..., -1]
 Entry (j,j) = (im * m_j * 2π / L)^p
 """
 function fourier_diff_operator(N::Int, L::Float64, p::Int)
+    return spdiagm(0 => _fourier_diagonal(N, L, p))
+end
+
+function _fourier_diagonal(N::Int, L::Float64, p::Int)
     @assert N >= 1 "N must be positive"
     @assert L > 0 "L must be positive"
+    isfinite(L) && isfinite(2π/L) || throw(ArgumentError("Expected a finite Fourier period and scale"))
     @assert p >= 0 "Derivative order must be non-negative"
 
     wavenumbers = fftfreq(N, N)  # [0, 1, ..., N/2-1, -N/2, ..., -1]
-    d = [(im * m * 2π / L)^p for m in wavenumbers]
-    return spdiagm(0 => d)
+    factors = [(im * m * 2π / L)^p for m in wavenumbers]
+    all(isfinite, factors) || throw(ArgumentError("Nonfinite Fourier derivative weights"))
+    return factors
 end
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -33,7 +39,7 @@ end
 # ──────────────────────────────────────────────────────────────────────────────
 
 """
-    fourier_multiply_operator(f_hat, N; tol=1e-14) -> SparseMatrixCSC{ComplexF64}
+    fourier_multiply_operator(f_hat, N; tol=1e-14 * maximum(abs, f_hat)) -> SparseMatrixCSC{ComplexF64}
 
 Build the N×N sparse circulant multiplication matrix in Fourier coefficient space.
 
@@ -45,25 +51,29 @@ In Fourier space, pointwise multiplication becomes circular convolution:
 
 `f_hat` should be the FFT of f divided by N (i.e., the spectral coefficients).
 """
-function fourier_multiply_operator(f_hat::AbstractVector, N::Int; tol::Float64=1e-14)
+function fourier_multiply_operator(f_hat::AbstractVector, N::Int; tol::Float64=_field_cutoff(f_hat, 1e-14))
     @assert length(f_hat) >= 1
+    _check_multiplier(f_hat, tol)
 
-    rows = Int[]
-    cols = Int[]
-    vals = ComplexF64[]
-
-    for i in 1:N
-        for j in 1:N
-            # M[i,j] = f_hat[(i-j) mod N + 1]  (1-indexed circular)
-            k = mod(i - j, N) + 1
-            val = k <= length(f_hat) ? f_hat[k] : zero(ComplexF64)
-            if abs(val) > tol
-                push!(rows, i); push!(cols, j); push!(vals, val)
-            end
+    # Each retained Fourier shift contributes exactly one entry per column.
+    # Start at the wrap point to emit the circulant rows in ascending order.
+    shifts = [k - 1 for k in 1:min(N, length(f_hat)) if abs(f_hat[k]) > tol]
+    ptr = Vector{Int}(undef, N + 1)
+    rows = Vector{Int}(undef, N * length(shifts))
+    vals = Vector{ComplexF64}(undef, length(rows))
+    pos = 1
+    ptr[1] = pos
+    for col in 1:N
+        split = searchsortedfirst(shifts, N - col + 1)
+        for group in (split:length(shifts), 1:split-1), i in group
+            shift = shifts[i]
+            rows[pos] = mod(col - 1 + shift, N) + 1
+            vals[pos] = f_hat[shift + 1]
+            pos += 1
         end
+        ptr[col + 1] = pos
     end
-
-    return sparse(rows, cols, vals, N, N)
+    return SparseMatrixCSC(N, N, ptr, rows, vals)
 end
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -77,5 +87,7 @@ Return N equally-spaced points on [0, L), excluding the right endpoint.
 """
 function fourier_points(N::Int, L::Float64)
     @assert N >= 1 && L > 0
+    isfinite(L) || throw(ArgumentError("Expected a finite period"))
+    L > floatmax(Float64) / N && return [(j / N) * L for j in 0:N-1]
     return [j * L / N for j in 0:N-1]
 end

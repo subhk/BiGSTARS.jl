@@ -4,6 +4,22 @@ using SparseArrays
 using LinearAlgebra
 
 @testset "MPI prep helpers" begin
+    @testset "Weighted overflow in ordinary and reusable assembly" begin
+        p = EVP(Domain(x=FourierTransformed(), y=Fourier(5,[0,2π])),
+                variables=[:u], eigenvalue=:s)
+        p[:a] = 1e308
+        @equation p s*u == a*u - a*dx(dx(u))
+        cache = discretize(p)
+        work = BiGSTARS._union_template(cache.A_components, 0, 5, 5)
+        refill(k) = BiGSTARS._fill_union_values!(work, cache.A_components, BiGSTARS._k_values(cache,k))
+        @test all(==(1e308), refill(0.0).vals)
+        @test all(==(1e308), last(first(BiGSTARS._assemble_csr(cache,0.0,0,5))))
+        @test_throws ArgumentError assemble(cache,1.0)
+        @test_throws ArgumentError BiGSTARS._assemble_csr(cache,1.0,0,5)
+        @test_throws ArgumentError refill(1.0)
+        @test all(==(1e308), refill(0.0).vals)
+    end
+
     @testset "_to_csr returns row-major CSR of a sparse matrix" begin
         # 3x3 with known pattern
         A = sparse(ComplexF64[
@@ -104,6 +120,22 @@ using LinearAlgebra
         @test BiGSTARS._sigma_schedule(3.0, 0, 0.2, 1.2) == [3.0]
         # σ₀ = 0: base floors to 1.0 so the retry shifts still vary (not all zero)
         @test BiGSTARS._sigma_schedule(0.0, 2, 0.2, 1.2) == [0.0, 0.2, 0.24, -0.2, -0.24]
+        @test_throws ArgumentError BiGSTARS._sigma_schedule(floatmax(Float64), 1, 0.2, 1.2)
+        @test_throws ArgumentError BiGSTARS._sigma_schedule(1.0, -1, 0.2, 1.2)
+        @test BiGSTARS._at_shift(1.0+1e-15im, 1.0, 1e-10)
+        @test BiGSTARS._at_shift(0.0im, 0.0, 1e-10)
+        @test BiGSTARS._at_shift(3.1e-16 + 1e-18im, 0., 1e-10, 0.2)
+        @test !BiGSTARS._at_shift(1e-20, 2e-20, 1e-10)
+        @test !BiGSTARS._at_shift(1e-20, 0., 1e-10, 2e-20)
+        @test !BiGSTARS._at_shift(1.0+0.01im, 1.0, 1e-10)
+        @test !BiGSTARS._at_shift(complex(1.3e308,1.3e308), 1e308, 1e-10)
+        for unit in (1e-300, 1e-14, 1., 1e200, 1e308)
+            @test !BiGSTARS._stable_leads(1.201unit, 1.29unit, nothing)
+            @test BiGSTARS._stable_leads(1.201unit, 1.201001unit, nothing)
+        end
+        @test BiGSTARS._stable_leads(0., 0., nothing)
+        @test BiGSTARS._stable_leads(1e-8, 2e-8, 1e-5)
+        @test !BiGSTARS._stable_leads(1., 1., 0.)
     end
 
     @testset "solve without the extension throws an install hint" begin
@@ -140,6 +172,19 @@ using LinearAlgebra
         end
         # empty group (more groups than wavenumbers)
         @test BiGSTARS._group_indices(2, 4, 3) == Int[]
+    end
+
+    @testset "Whole-sweep validation without wavenumber-dependent traces" begin
+        p = EVP(Domain(z=Chebyshev(8, [0,1])), variables=[:u], eigenvalue=:s)
+        @equation p s*u == -dz(dz(u))
+        @bc p left(u) == 0
+        @bc p right(u) == 0
+        cache = discretize(p)
+        @test BiGSTARS._sweep_wavenumbers(cache, 0:2) == [0.,1.,2.]
+        @test BiGSTARS._sweep_wavenumbers(cache, Int[]) isa Vector{Float64}
+        for ks in ([1.,missing], [1.,Inf], [1.,NaN], [1.,-Inf])
+            @test_throws ArgumentError BiGSTARS._sweep_wavenumbers(cache, ks)
+        end
     end
 
     @testset "_place_in_block_rows matches place_in_block row-slice" begin
@@ -190,8 +235,6 @@ end
         @derive_bc p v left(v) == 0
         @derive_bc p v right(v) == 0
         @equation p sigma * psi == v
-        @bc p left(psi) == 0
-        @bc p right(psi) == 0
         discretize(p; augment_derived=true)
     end
     function mk_plain()
@@ -211,6 +254,8 @@ end
             Ar, Br = BiGSTARS.assemble_rows(rc, k, rs, re)                  # restricted (direct sum)
             Af, Bf = BiGSTARS.assemble_rows(cache, k, rs, re)              # full (2a slice)
             @test Ar ≈ Af && Br ≈ Bf
+            @test BiGSTARS._assemble_csr(rc, k, rs, re) == map(BiGSTARS._to_csr, (Af, Bf))
+            @test_throws ArgumentError BiGSTARS._assemble_csr(rc, k, 0, re ÷ 2)
             @test_throws ArgumentError BiGSTARS.assemble_rows(rc, k, 0, re ÷ 2)  # range mismatch
         end
         # double restriction is rejected
@@ -235,8 +280,6 @@ end
             @derive_bc p v left(v) == 0
             @derive_bc p v right(v) == 0
             @equation p sigma * psi == v
-            @bc p left(psi) == 0
-            @bc p right(psi) == 0
             discretize(p; augment_derived=true)
         end
         function mkcache_legacy()
@@ -244,7 +287,7 @@ end
             p = EVP(dom, variables=[:w,:zeta], eigenvalue=:sigma)
             @derive p v dx(dx(v)) + dy(dy(v)) = dy(dz(w)) - dx(zeta)
             @equation p sigma * w == v - dz(dz(w))
-            @equation p sigma * zeta == dz(w)
+            @equation p sigma * zeta == dz(w) + dz(dz(zeta))
             @bc p left(w) == 0; @bc p right(w) == 0
             @bc p left(dz(zeta)) == 0; @bc p right(dz(zeta)) == 0
             discretize(p; augment_derived=false)
@@ -258,6 +301,8 @@ end
                 @test size(A_rows) == (re - rs, N) && size(B_rows) == (re - rs, N)
                 @test A_rows ≈ Afull[(rs+1):re, :]
                 @test B_rows ≈ Bfull[(rs+1):re, :]
+                @test BiGSTARS._assemble_csr(cache, k, rs, re) ==
+                      map(BiGSTARS._to_csr, (A_rows, B_rows))
             end
             @test BiGSTARS._assemble_B_full(cache, k) ≈ Bfull
         end
@@ -272,6 +317,17 @@ end
         @test !passes(1e25, [1.0], [0.0])
         @test !passes(1e25, [1.0], [1e-20])
         @test !passes(Inf, [1.0], [1.0])
+        λ = complex(1.3e308,1.3e308)
+        @test isfinite(λ) && isinf(abs(λ))
+        @test !passes(λ, [1.], [1.])
+        @test passes(λ, [λ], [1.])
+        @test passes(λ, [λ * 1e-308], [1e-308])
+        @test passes(1., [λ], [λ])
+        for magnitude in (1e-308, 1e308)
+            @test passes(1., [magnitude], [magnitude])
+            @test !passes(0., [magnitude], [magnitude])
+            @test !passes(0.5, [magnitude], [magnitude])
+        end
     end
 
     @testset "_union_block_nnz covers every per-k pattern" begin
@@ -281,7 +337,7 @@ end
         @bc p left(u) == 0; @bc p right(u) == 0
         cache = discretize(p)
         N = cache.N_total
-        d, o = BiGSTARS._union_block_nnz(cache.A_components, 0, N, N)
+        d, o = BiGSTARS._union_block_nnz(BiGSTARS._union_template(cache.A_components, 0, N, N))
         @test length(d) == N && length(o) == N
         @test all(==(0), o)                                   # single rank ⇒ all columns diagonal
         for k in (0.5, 1.0, 7.0)
@@ -299,7 +355,7 @@ end
         # sub-range (multi-rank scenario): exercises the M[rstart+1:rend,:] slice branch and
         # a partial diagonal column block ⇒ some off-diagonal counts must be nonzero.
         rs, re = 0, cld(N, 2)
-        ds, os = BiGSTARS._union_block_nnz(cache.A_components, rs, re, N)
+        ds, os = BiGSTARS._union_block_nnz(BiGSTARS._union_template(cache.A_components, rs, re, N))
         @test length(ds) == re - rs && length(os) == re - rs
         @test any(>(0), os)                                   # owned cols [0,N/2) ⇒ remote cols exist
         for (lr, gr) in enumerate(rs:(re - 1))
@@ -315,15 +371,16 @@ end
         cache = discretize(p)
         N = cache.N_total
         T = BiGSTARS._union_template(cache.A_components, 0, N, N)
-        @test size(T) == (N, N) && eltype(T) == ComplexF64
-        @test all(iszero, nonzeros(T))                         # all-zero values
+        @test length(T.rowptr) == N+1 && eltype(T.vals) == ComplexF64
+        @test all(iszero, T.vals)
         Uref = sum(abs.(M) for M in values(cache.A_components))
-        @test T.colptr == Uref.colptr && T.rowval == Uref.rowval   # exactly the union structure
+        ptr, cols, _ = BiGSTARS._to_csr(Uref)
+        @test T.rowptr == ptr && T.colind == cols
         for k in (0.5, 0.0, 7.0)
             Ak, _ = BiGSTARS.assemble_rows(cache, k, 0, N)
-            S = BiGSTARS._fill_union_values!(T, Ak)
-            @test S == Ak
-            @test S.colptr == Uref.colptr && S.rowval == Uref.rowval
+            S = BiGSTARS._fill_union_values!(T, cache.A_components, BiGSTARS._k_values(cache, k))
+            @test BiGSTARS.sparse_from_csr((S.rowptr, S.colind, S.vals)) == Ak
+            @test S === T && S.rowptr == ptr && S.colind == cols
         end
     end
 

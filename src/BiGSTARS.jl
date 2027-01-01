@@ -72,6 +72,7 @@ module BiGSTARS
     include("lowering.jl")
     include("k_separation.jl")
     include("boundary.jl")
+    include("sparse_assembly.jl")
 
     # Eigenproblem result types (shared by the solver and reconstruction)
     include("results.jl")
