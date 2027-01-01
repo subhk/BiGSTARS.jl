@@ -27,6 +27,8 @@ cache = discretize(prob)
 ng = (nprocs % 2 == 0) ? 2 : 1
 ks = [0.5, 1.0, 0.0, 0.0, 2.0]  # both groups refill at zero after a nonzero k
 
+@test_throws ArgumentError solve(cache, ks; sigma_0=10.0, manage_init=false)
+
 # Reuse path on a full cache: A/B/eps held across the group's k-subset.
 res = solve(cache, ks; sigma_0=10.0, nev=4, which=:LM, tol=1e-10,
             ngroups=ng, reuse_factorization=true)
@@ -113,6 +115,7 @@ end
 # finalizing our own MPI session, without triggering a second cleanup at exit.
 SlepcWrap.SlepcFinalize()
 PetscWrap.PetscFinalize()
+@test_throws ArgumentError solve(cache, ks; sigma_0=10.0, nev=4, reuse_factorization=true)
 MPI.Finalize()
 @test MPI.Finalized()
 @test_throws ArgumentError solve(cache, ks; sigma_0=10.0)

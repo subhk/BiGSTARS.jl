@@ -552,6 +552,12 @@ function BiGSTARS.solve(cache::BiGSTARS.DiscretizationCache, k_values;
         for (name, value) in pairs((; manage_init, reuse_factorization, verbose))
             _check_option(name, value, Bool)
         end
+        # An application can finalize the solver libraries while MPI is
+        # still active. Reject stale or missing state before creating objects.
+        if !manage_init || _SLEPC_INITED[]
+            _petsc_initialized() && _slepc_initialized() ||
+                throw(ArgumentError("solve requires initialized PETSc and SLEPc libraries"))
+        end
         n_tries >= 0 || throw(ArgumentError("n_tries must be nonnegative"))
         maxiter > 0 || throw(ArgumentError("maxiter must be positive"))
         ncv == 0 || ncv >= nev || throw(ArgumentError("ncv must be zero or at least nev"))

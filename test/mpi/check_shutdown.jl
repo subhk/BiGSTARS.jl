@@ -10,7 +10,9 @@ atexit() do code
         petsc, slepc = Ref{Cint}(0), Ref{Cint}(0)
         @assert iszero(ccall((:PetscFinalized, PetscWrap.libpetsc), Cint, (Ref{Cint},), petsc))
         @assert iszero(ccall((:SlepcFinalized, SlepcWrap.libslepc), Cint, (Ref{Cint},), slepc))
-        @assert !iszero(slepc[]) && !iszero(petsc[]) && MPI.Finalized()
+        @assert !iszero(slepc[]) "SLEPc is still active"
+        @assert !iszero(petsc[]) "PETSc is still active"
+        @assert MPI.Finalized() "MPI is still active"
     catch err
         @error "Incomplete solver shutdown" exception=(err, catch_backtrace())
         exit(1)
